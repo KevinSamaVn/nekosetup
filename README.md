@@ -32,7 +32,6 @@ Chỉ dùng cấu hình 6, 7 thì không cần nginx, cert hay CloudFront.
 ## Cài đặt
 
 ```bash
-ssh -o ServerAliveInterval=30 root@IP_VPS
 curl -fsSL -o neko-setup.sh https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh
 sudo bash neko-setup.sh
 ```
