@@ -16,7 +16,10 @@
 #   sudo bash neko-setup.sh                 # chọn cấu hình, nhập thông tin, xem lại rồi mới cài
 #   sudo bash neko-setup.sh -c file.conf    # nạp giá trị từ file (làm gợi ý)
 #   sudo bash neko-setup.sh -c file.conf -y # không hỏi, cài luôn (tự động hoá)
+#   sudo bash neko-setup.sh --new-uuid [UUID]  # đổi UUID của tất cả link, in link mới ngay
+#   sudo bash neko-setup.sh --uninstall        # gỡ toàn bộ những gì script đã cài (hỏi xác nhận)
 #   bash neko-setup.sh -h                   # xem trợ giúp
+# Sau khi cài có sẵn lệnh: neko-uuid, neko-uninstall, neko-check, neko-diag
 #
 # Yêu cầu: root; Cloudflare Origin cert nếu dùng cấu hình qua nginx
 #          (/etc/ssl/cloudflare/origin.pem + origin.key, đổi bằng NEKO_CERT_FILE / NEKO_KEY_FILE).
@@ -25,7 +28,7 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="5.0"
+VERSION="5.1"
 
 # ----------------------------- Hằng số hệ thống ------------------------------
 XDIR=/usr/local/etc/xray
@@ -52,7 +55,7 @@ KEYSPEC=(
   CF80_ADDR:addr  CF80_PORT:port  CF80_HOST:host  CF80_PATH:path
   CF443_ADDR:addr CF443_PORT:port CF443_HOST:host CF443_PATH:path CF443_SNI:host
   WS_ADDR:addr    WS_PORT:wsport  WS_HOST:host    WS_PATH:path    WS_SNI:host
-  XS_ADDR:addr    XS_PORT:lport   XS_HOST:host    XS_PATH:path    XS_SNI:host
+  XS_ADDR:addr    XS_PORT:wsport  XS_HOST:host    XS_PATH:path    XS_SNI:host
   XA_ADDR:addr    XA_PORT:lport   XA_HOST:host    XA_PATH:path    XA_SNI:host
   RE_ADDR:addr    RE_PORT:lport   RE_HOST:host    RE_PATH:path    RE_SNI:host RE_TARGET:target
   TCP_ADDR:addr   TCP_PORT:lport  TCP_HOST:host   TCP_PATH:path
@@ -73,7 +76,7 @@ cfg_spec() { case $1 in
   cf80)  echo "CF_ORIGIN:host CF80_ADDR:addr CF80_PORT:port CF80_HOST:host CF80_PATH:path" ;;
   cf443) echo "CF_ORIGIN:host CF443_ADDR:addr CF443_PORT:port CF443_HOST:host CF443_PATH:path CF443_SNI:host" ;;
   ws)    echo "WS_ADDR:addr WS_PORT:wsport WS_HOST:host WS_PATH:path WS_SNI:host" ;;
-  xs)    echo "XS_ADDR:addr XS_PORT:lport XS_HOST:host XS_PATH:path XS_SNI:host" ;;
+  xs)    echo "XS_ADDR:addr XS_PORT:wsport XS_HOST:host XS_PATH:path XS_SNI:host" ;;
   xa)    echo "XA_ADDR:addr XA_PORT:lport XA_HOST:host XA_PATH:path XA_SNI:host" ;;
   re)    echo "RE_ADDR:addr RE_PORT:lport RE_HOST:host RE_PATH:path RE_SNI:host RE_TARGET:target" ;;
   tcp)   echo "TCP_ADDR:addr TCP_PORT:lport TCP_HOST:host TCP_PATH:path" ;;
@@ -83,7 +86,9 @@ has_cf()    { enabled cf80 || enabled cf443; }
 has_nginx() { has_cf || enabled ws || enabled xs || enabled xa; }
 kind_of()   { local s; for s in "${KEYSPEC[@]}"; do [ "${s%%:*}" = "$1" ] && { echo "${s##*:}"; return; }; done; return 0; }
 
-ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""
+ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""
+STATE=/etc/neko-setup.state          # ghi lại những gì script đã tự cài (để gỡ đúng)
+SHARE=/usr/local/share/neko
 IS_TTY=0; [ -t 1 ] && IS_TTY=1
 WARN_FILE=""
 
@@ -160,7 +165,8 @@ validate_all() {
   local seen=" " ports=() p label
   enabled ws  && ports+=("WS_PORT:$WS_PORT")
   enabled xa  && ports+=("XA_PORT:$XA_PORT")
-  enabled xs  && ports+=("XS_PORT:$XS_PORT")
+  # WS và XS có thể cùng cổng 443 (nginx tách theo Host/path); các trường hợp khác không được trùng
+  if enabled xs && ! { enabled ws && [ "$XS_PORT" = 443 ] && [ "$WS_PORT" = 443 ]; }; then ports+=("XS_PORT:$XS_PORT"); fi
   enabled re  && ports+=("RE_PORT:$RE_PORT")
   enabled tcp && ports+=("TCP_PORT:$TCP_PORT")
   for p in "${ports[@]:-}"; do
@@ -176,12 +182,20 @@ validate_all() {
       [ -z "$h" ] || [ "$h" != "$WS_HOST" ] || { echo "  ${C_R}✗${C_0} Host WS 443 ($WS_HOST) không được trùng Origin/Host của CloudFront"; bad=1; }
     done
   fi
+  if enabled xs && [ "$XS_PORT" = 443 ] && has_cf; then
+    for h in "$CF_ORIGIN" "$CF80_HOST" "$CF443_HOST"; do
+      [ -z "$h" ] || [ "$h" != "$XS_HOST" ] || { echo "  ${C_R}✗${C_0} Host stream-up ($XS_HOST) không được trùng Origin/Host của CloudFront khi dùng cổng 443"; bad=1; }
+    done
+  fi
   if has_cf; then
     for h in "$CF80_HOST" "$CF443_HOST"; do
       [ -z "$h" ] || [ "$h" != "$CF_ORIGIN" ] || { echo "  ${C_R}✗${C_0} Host CloudFront ($h) không được trùng Origin"; bad=1; }
     done
   fi
   # Cảnh báo (không chặn)
+  if enabled xs && [ "$XS_PORT" != 443 ]; then
+    warn "Stream-up (cổng $XS_PORT): Cloudflare chỉ proxy gRPC ở cổng 443 và cần bật Network > gRPC. Qua mây cam, stream-up ở cổng khác 443 thường không chạy; nên đặt cổng 443"
+  fi
   for p in "ws:$WS_PORT" "xa:$XA_PORT" "xs:$XS_PORT"; do
     enabled "${p%%:*}" || continue
     [[ $CF_HTTPS_PORTS == *" ${p##*:} "* ]] || warn "Cổng ${p##*:} (${p%%:*}) không nằm trong danh sách cổng HTTPS Cloudflare Proxy hỗ trợ (443, 2053, 2083, 2087, 2096, 8443)"
@@ -257,11 +271,11 @@ collect_ws() {
 collect_xs() {
   cfg_header 4 "$(cfg_name xs)"
   field XS_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
-  field XS_PORT lport "Port" "Cổng nginx lắng nghe và cũng là cổng trong link" "2083"
-  field XS_HOST host "XHTTP Host" "Tên miền đã bật Cloudflare Proxy (mây CAM) và trỏ về IP VPS"
+  field XS_PORT wsport "Port" "Cổng trong link. Stream-up qua Cloudflare cần gRPC, mà Cloudflare chỉ proxy gRPC ở cổng 443, nên khuyên dùng 443" "443"
+  field XS_HOST host "XHTTP Host" "Tên miền đã bật Cloudflare Proxy (mây CAM). Có thể trùng host WS, nginx tách theo path"
   field XS_PATH path "XHTTP Path" "Đường dẫn XHTTP" "/nekopat"
   field XS_SNI host "SNI" "Để trống = dùng luôn XHTTP Host" "$XS_HOST"
-  hint "Chế độ XHTTP cố định: stream-up"
+  hint "Chế độ XHTTP cố định: stream-up. Cloudflare: bật Network > gRPC = On"
 }
 collect_xa() {
   cfg_header 5 "$(cfg_name xa)"
@@ -422,6 +436,16 @@ ws_plain_port() { echo $((PORT_WS_BASE + 2 * $(path_idx "$1"))); }
 ws_enc_port()   { echo $((PORT_WS_BASE + 2 * $(path_idx "$1") + 1)); }
 
 # =============================================================================
+# Ghi nhận thứ script đã cài (phục vụ gỡ cài đặt)
+# =============================================================================
+state_get() { [ -f "$STATE" ] || return 0; grep -m1 "^$1=" "$STATE" | cut -d= -f2- || true; }
+state_once() { touch "$STATE"; grep -q "^$1=" "$STATE" 2>/dev/null || echo "$1=$2" >> "$STATE"; }
+state_add_port() { # state_add_port CỔNG: thêm vào danh sách cổng script đã mở trên ufw
+  local cur; cur=$(state_get UFW_PORTS); [[ " $cur " == *" $1 "* ]] && return 0
+  sed -i '/^UFW_PORTS=/d' "$STATE"; echo "UFW_PORTS=$(echo "$cur $1" | xargs)" >> "$STATE"
+}
+
+# =============================================================================
 # Các giai đoạn cài đặt (mỗi hàm chạy trong run_stage, log ghi vào $LOG)
 # =============================================================================
 load_secrets() {
@@ -460,12 +484,15 @@ stage_check_system() {
 stage_apt_update() { apt-get update -qq; }
 
 stage_install_deps() {
+  state_once VERSION "$VERSION"
+  if has_nginx && ! dpkg -s nginx >/dev/null 2>&1; then state_once NGINX_BY_NEKO 1; fi
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssl curl python3 ca-certificates
   if has_nginx; then DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx; fi
 }
 
 stage_install_xray() {
   if ! command -v xray >/dev/null; then
+    state_once XRAY_BY_NEKO 1
     echo "Chưa có Xray, đang cài bằng script chính thức của XTLS"
     curl -fsSL -o /tmp/xray-install.sh https://github.com/XTLS/Xray-install/raw/main/install-release.sh
     bash /tmp/xray-install.sh install
@@ -530,7 +557,7 @@ gen_nginx_site() {
   echo '    listen 443 ssl http2 default_server backlog=4096;'
   enabled ws && [ "$WS_PORT" != 443 ] && echo "    listen $WS_PORT ssl http2 default_server;"
   enabled xa && echo "    listen $XA_PORT ssl http2 default_server;"
-  enabled xs && echo "    listen $XS_PORT ssl http2 default_server;"
+  enabled xs && [ "$XS_PORT" != 443 ] && echo "    listen $XS_PORT ssl http2 default_server;"
   cat << EOF
     server_name _;
     ssl_certificate     /etc/ssl/certs/default.crt;
@@ -540,10 +567,13 @@ gen_nginx_site() {
 }
 EOF
 
+  # Stream-up cùng cổng 443 và cùng host với WS thì gộp thành một location (tách theo path)
+  local names=() xs_merge=0
+  enabled ws && names+=("$WS_HOST")
+  if has_cf; then names+=("$CF_ORIGIN" "${CF_HOSTS[@]}"); fi
+  if enabled xs && [ "$XS_PORT" = 443 ] && [ "${#names[@]}" -gt 0 ] && [[ " ${names[*]} " == *" $XS_HOST "* ]]; then xs_merge=1; fi
+
   if has_cf || enabled ws; then
-    local names=()
-    enabled ws && names+=("$WS_HOST")
-    if has_cf; then names+=("$CF_ORIGIN" "${CF_HOSTS[@]}"); fi
     echo
     echo '# VLESS WS: cổng 80/443 (đường CloudFront) và cổng WS TLS'
     echo 'server {'
@@ -586,6 +616,23 @@ EOF
     }
 EOF
     done
+    if [ "$xs_merge" = 1 ]; then
+      cat << EOF
+
+    # XHTTP stream-up dùng chung cổng 443 và host với WS (tách theo path)
+    location $XS_PATH/ {
+        access_log off;
+        client_max_body_size 0;
+        client_body_timeout 1h;
+        grpc_pass grpc://127.0.0.1:$PORT_XS;
+        grpc_set_header Host \$host;
+        grpc_set_header X-Real-IP \$remote_addr;
+        grpc_set_header X-Forwarded-For \$remote_addr;
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
+    }
+EOF
+    fi
     cat << 'EOF'
 
     location @decoy { try_files /index.html =404; }
@@ -597,6 +644,7 @@ EOF
   # XHTTP: mỗi cấu hình một server riêng, cổng riêng, inbound riêng
   for id in xa xs; do
     enabled "$id" || continue
+    [ "$id" = xs ] && [ "$xs_merge" = 1 ] && continue
     local host port path up mode
     if [ $id = xa ]; then host=$XA_HOST; port=$XA_PORT; path=$XA_PATH; up=$PORT_XA; mode=auto
     else                  host=$XS_HOST; port=$XS_PORT; path=$XS_PATH; up=$PORT_XS; mode=stream-up; fi
@@ -842,8 +890,11 @@ SYSEOF
   systemctl daemon-reload
 
   if command -v ufw >/dev/null && [[ $(ufw status 2>/dev/null) == *"Status: active"* ]]; then
-    local p
-    for p in $(listen_ports); do ufw allow "$p/tcp" >/dev/null; done
+    local p before; before=$(ufw status 2>/dev/null)
+    for p in $(listen_ports); do
+      [[ $before == *"$p/tcp"* ]] || state_add_port "$p"
+      ufw allow "$p/tcp" >/dev/null
+    done
     for p in 8388/tcp 8388/udp 443/udp; do ufw delete allow "$p" >/dev/null 2>&1 || true; done
     echo "Đã mở cổng trên ufw: $(listen_ports)"
   else
@@ -868,6 +919,7 @@ write_tools() {
   enabled tcp   && { dns+="$TCP_ADDR "; xr_ports+="$TCP_PORT "; }
   has_nginx && ngx_ports="80 443 $ngx_ports"
   local d_origin=""; has_cf && d_origin=$CF_ORIGIN
+  local xs_probe=""; enabled xs && xs_probe="$XS_HOST|$XS_PORT|$XS_PATH"
   cat > /etc/neko-check.conf << CHECKCONF
 WS_TESTS="$ws_tests"
 CF_TESTS="$cf_tests"
@@ -875,6 +927,7 @@ CF_ADDRS="$cf_addrs"
 DNS_HOSTS="$(printf '%s\n' $dns | awk '!s[$0]++' | tr '\n' ' ')"
 NGX_PORTS="$(printf '%s\n' $ngx_ports | awk 'NF && !s[$0]++' | tr '\n' ' ')"
 XRAY_PORTS="$xr_ports"
+XS_PROBE="$xs_probe"
 DECOY_HOST="${d_origin:-${WS_HOST:-${XA_HOST:-$XS_HOST}}}"
 CHECKCONF
 
@@ -946,6 +999,18 @@ if [ -n "$CF_TESTS" ]; then
     else chk "$a ($ip) dẫn tới distribution $h" 200 "$(code 10 --resolve "$h:80:$ip" "http://$h/")"; fi
   done
 fi
+if [ -n "$XS_PROBE" ]; then
+  echo "== XHTTP stream-up (qua Cloudflare)"
+  IFS='|' read -r xh xp xpath <<< "$XS_PROBE"
+  chk "nginx -> Xray (POST gRPC, nội bộ)" 400 "$(code 6 --http2 -k --resolve "$xh:$xp:127.0.0.1" -X POST -H 'Content-Type: application/grpc' "https://$xh:$xp$xpath/neko-check")"
+  pub=$(code 8 --http2 -X POST -H 'Content-Type: application/grpc' "https://$xh:$xp$xpath/neko-check")
+  case $pub in
+    400) ok "Qua tên miền công khai: Xray nhận được yêu cầu gRPC (400)" ;;
+    403) bad "Cloudflare chặn yêu cầu gRPC (403): bật Network > gRPC = On và dùng cổng 443" ;;
+    000) bad "Không kết nối được tới $xh:$xp (DNS, mây cam, cổng?)" ;;
+    *)   bad "Qua tên miền công khai nhận mã $pub (cần 400): Cloudflare/nginx đang chặn hoặc đổi yêu cầu" ;;
+  esac
+fi
 echo "== Tên miền có DNS"
 for h in $DNS_HOSTS; do
   [[ $h =~ ^[0-9.]+$ ]] && { ok "$h là địa chỉ IP"; continue; }
@@ -957,6 +1022,22 @@ for k in net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.
 done
 CHECKEOF
   chmod +x /usr/local/bin/neko-check
+}
+install_commands() {
+  mkdir -p "$SHARE"
+  local self; self=$(readlink -f "$0" 2>/dev/null || true)
+  if [ -f "$self" ] && [[ $self != /dev/* && $self != /proc/* ]]; then install -m 755 "$self" "$SHARE/neko-setup.sh"; fi
+  local c f
+  for c in "uuid:--new-uuid" "uninstall:--uninstall"; do
+    f=/usr/local/bin/neko-${c%%:*}
+    cat > "$f" << WRAPEOF
+#!/usr/bin/env bash
+S=$SHARE/neko-setup.sh
+[ -x "\$S" ] || { echo "Không tìm thấy \$S. Tải lại neko-setup.sh rồi chạy: bash neko-setup.sh ${c##*:}"; exit 1; }
+exec bash "\$S" ${c##*:} "\$@"
+WRAPEOF
+    chmod +x "$f"
+  done
 }
 stage_install_tools() { write_tools; }
 
@@ -996,7 +1077,7 @@ stage_links() {
     enabled xs    && echo "vless://$UUID@$XS_ADDR:$XS_PORT?mode=stream-up&path=$(enc_path "$XS_PATH")&security=tls&alpn=h2&encryption=none&host=$XS_HOST&type=xhttp&sni=$XS_SNI#Neko-XHTTP-StreamUp-$XS_PORT"
     enabled xa    && echo "vless://$UUID@$XA_ADDR:$XA_PORT?mode=auto&path=$(enc_path "$XA_PATH")&security=tls&alpn=h2&encryption=none&host=$XA_HOST&type=xhttp&sni=$XA_SNI#Neko-XHTTP-$XA_PORT"
     enabled re    && echo "vless://$UUID@$RE_ADDR:$RE_PORT?mode=auto&path=$(enc_path "$RE_PATH")&security=reality&encryption=none&pbk=$RE_PUBLIC&host=$RE_HOST&fp=chrome&type=xhttp&sni=$RE_SNI&sid=$RE_SID#Neko-REALITY-$RE_PORT"
-    enabled tcp   && echo "vless://$UUID@$TCP_ADDR:$TCP_PORT?security=&encryption=$ENCP&host=$TCP_HOST&headerType=http&type=tcp&path=$(enc_path "$TCP_PATH")#Neko-TCP-$TCP_PORT"
+    enabled tcp   && echo "vless://$UUID@$TCP_ADDR:$TCP_PORT?security=none&encryption=$ENCP&host=$TCP_HOST&headerType=http&type=tcp&path=$(enc_path "$TCP_PATH")#Neko-TCP-$TCP_PORT"
     true
   } > "$LINKS"
   chmod 600 "$LINKS"
@@ -1065,7 +1146,7 @@ run_installation() {
   run_stage "Tạo link VLESS và hoàn tất"              stage_links
   echo; echo "  ${C_G}${C_B}✔ Cài đặt hoàn tất thành công!${C_0}"
 }
-stage_network_tools() { stage_network_firewall; write_tools; }
+stage_network_tools() { stage_network_firewall; write_tools; install_commands; }
 
 print_result() {
   echo; echo "${C_B}Các link VLESS (đã lưu ở $LINKS):${C_0}"; cat "$LINKS"
@@ -1088,10 +1169,131 @@ CFGUIDE
   [ "${#proxied[@]}" = 0 ] || echo "Cloudflare DNS : ${proxied[*]} = mây CAM (Proxied); SSL/TLS = Full (strict), bật WebSockets, tắt \"Always Use HTTPS\""
   enabled re  && uniq_add direct "$RE_ADDR"; enabled tcp && uniq_add direct "$TCP_ADDR"
   [ "${#direct[@]}" = 0 ] || echo "DNS-only       : ${direct[*]} = mây XÁM (không qua proxy), REALITY/TCP không đi qua được Cloudflare/CloudFront"
+  enabled xs && echo "Stream-up      : Cloudflare > Network > gRPC = On (bắt buộc), host $XS_HOST mây CAM, nên dùng cổng 443; kiểm tra bằng neko-check"
   echo "Firewall của nhà cung cấp VPS: mở TCP 22 và $(listen_ports)"
   echo
-  echo "Xong. Xem tải: neko-diag   |   Kiểm tra lại các đường: neko-check"
+  echo "Xong. Xem tải: neko-diag   |   Kiểm tra: neko-check   |   Đổi UUID: neko-uuid   |   Gỡ cài đặt: neko-uninstall"
   echo "Cấu hình đã nhập được lưu ở $SAVED (chạy lại: bash $0 -c $SAVED)"
+}
+
+# =============================================================================
+# Đổi UUID cho tất cả link
+# =============================================================================
+do_new_uuid() {
+  [ "$(id -u)" = 0 ] || die "Hãy chạy bằng root (sudo bash $0 --new-uuid)"
+  [ -f "$ENVF" ] && [ -f "$CONF" ] || die "Chưa có node do neko-setup cài (thiếu $ENVF hoặc $CONF)"
+  command -v xray >/dev/null || die "Không tìm thấy xray"
+  local old new=${ARG_UUID,,} re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  old=$(grep -m1 '^UUID=' "$ENVF" | cut -d= -f2)
+  [[ $old =~ $re ]] || die "UUID hiện tại trong $ENVF không hợp lệ"
+  [ -n "$new" ] || new=$(xray uuid)
+  [[ $new =~ $re ]] || die "UUID mới không hợp lệ: $new"
+  [ "$new" != "$old" ] || die "UUID mới trùng UUID cũ"
+
+  cp -a "$CONF" "$CONF.bak-uuid-$STAMP"
+  cp -a "$ENVF" "$ENVF.bak-uuid-$STAMP"
+  sed -i "s/$old/$new/g" "$CONF"
+  if ! xray run -test -c "$CONF" >/dev/null 2>&1; then
+    cp -a "$CONF.bak-uuid-$STAMP" "$CONF"; die "Cấu hình mới không hợp lệ, đã khôi phục cấu hình cũ"
+  fi
+  sed -i "s/^UUID=.*/UUID=$new/" "$ENVF"
+  systemctl restart xray; sleep 1
+  if [ "$(systemctl is-active xray)" != active ]; then
+    cp -a "$CONF.bak-uuid-$STAMP" "$CONF"; cp -a "$ENVF.bak-uuid-$STAMP" "$ENVF"; systemctl restart xray || true
+    die "Xray không chạy với UUID mới, đã khôi phục UUID cũ. Xem: journalctl -u xray -e --no-pager"
+  fi
+  # Tạo lại link từ cấu hình đã lưu; nếu không có thì thay UUID trực tiếp trong file link
+  if [ -f "$SAVED" ]; then
+    load_config "$SAVED"
+    stage_links >/dev/null
+  elif [ -f "$LINKS" ]; then
+    sed -i "s/$old/$new/g" "$LINKS"
+  fi
+  rm -f "$CONF.bak-uuid-$STAMP" "$ENVF.bak-uuid-$STAMP"
+  echo "${C_G}${C_B}✔ Đã đổi UUID cho tất cả cấu hình${C_0}"
+  echo "  UUID cũ: $old"
+  echo "  UUID mới: ${C_B}$new${C_0}"
+  echo "  (link cũ ngừng hoạt động ngay; xoá cấu hình cũ trong app của người dùng)"
+  echo; echo "${C_B}Các link VLESS với UUID mới:${C_0}"
+  if [ -f "$LINKS" ]; then cat "$LINKS"; else echo "  Không tìm thấy $LINKS"; fi
+}
+
+# =============================================================================
+# Gỡ toàn bộ những gì neko-setup đã cài
+# =============================================================================
+do_uninstall() {
+  set +e
+  [ "$(id -u)" = 0 ] || die "Hãy chạy bằng root (sudo bash $0 --uninstall)"
+  local xray_rm=0 nginx_rm=0 have_state=0 ans
+  [ -f "$STATE" ] && have_state=1
+  [ "$(state_get XRAY_BY_NEKO)" = 1 ] && xray_rm=1
+  [ "$(state_get NGINX_BY_NEKO)" = 1 ] && nginx_rm=1
+
+  section "Gỡ cài đặt neko-setup"
+  cat << LIST
+  Sẽ xoá:
+    - Cấu hình Xray ($CONF) và các bản sao lưu; dừng dịch vụ xray
+    - Cấu hình nginx do script tạo (site vpn, neko.conf, danh sách IP Cloudflare), trang mạo danh $DECOY
+    - Tối ưu hệ thống (sysctl, giới hạn file, drop-in systemd)
+    - Quy tắc ufw do script mở: $(state_get UFW_PORTS)
+    - UUID/khoá ($ENVF), cấu hình đã lưu ($SAVED), link ($LINKS), nhật ký, lệnh neko-check/neko-diag/neko-uuid/neko-uninstall
+LIST
+  if [ "$have_state" = 1 ]; then
+    [ "$xray_rm" = 1 ]  && echo "    - Gỡ luôn Xray (do script đã cài)"  || echo "  Giữ nguyên chương trình Xray (không phải do script cài)"
+    [ "$nginx_rm" = 1 ] && echo "    - Gỡ luôn gói nginx (do script đã cài)" || echo "  Giữ nguyên gói nginx (không phải do script cài)"
+  fi
+  echo "  ${C_Y}Cảnh báo:${C_0} UUID và khoá sẽ mất vĩnh viễn, mọi link hiện tại ngừng hoạt động."
+  if [ "$ASSUME_YES" != 1 ]; then
+    [ "$TTY_OK" = 1 ] || die "Không có terminal để xác nhận. Dùng: bash $0 --uninstall -y"
+    read -r -p $'\nGõ XOA (viết hoa) để xác nhận gỡ cài đặt, Enter để huỷ: ' ans </dev/tty
+    [ "$ans" = XOA ] || { echo "Đã huỷ, chưa thay đổi gì."; return 0; }
+    if [ "$have_state" = 0 ]; then
+      read -r -p "Không có ghi nhận cài đặt cũ. Gỡ luôn Xray và gói nginx khỏi máy? [y/N]: " ans </dev/tty
+      case ${ans,,} in y|yes) xray_rm=1; nginx_rm=1 ;; esac
+    fi
+  fi
+
+  echo; echo "Đang gỡ..."
+  # nginx
+  rm -f /etc/nginx/sites-enabled/vpn /etc/nginx/sites-available/vpn /etc/nginx/conf.d/neko.conf /etc/nginx/cloudflare.conf
+  [ -f /root/nginx.conf.orig ] && cp -a /root/nginx.conf.orig /etc/nginx/nginx.conf
+  rm -rf "$DECOY"; rm -f /etc/ssl/certs/default.crt /etc/ssl/private/default.key
+  if [ "$nginx_rm" = 1 ]; then
+    systemctl stop nginx 2>/dev/null; systemctl disable nginx 2>/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y nginx nginx-common nginx-core >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get autoremove -y >/dev/null 2>&1
+  elif command -v nginx >/dev/null; then
+    [ -f /etc/nginx/sites-available/default ] && ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+  fi
+  # Xray
+  systemctl stop xray 2>/dev/null
+  if [ "$xray_rm" = 1 ]; then
+    if curl -fsSL -o /tmp/xray-install.sh https://github.com/XTLS/Xray-install/raw/main/install-release.sh; then
+      bash /tmp/xray-install.sh remove --purge >/dev/null 2>&1; rm -f /tmp/xray-install.sh
+    else warn "Không tải được trình gỡ Xray chính thức, Xray vẫn còn trên máy"; fi
+  else
+    systemctl disable xray 2>/dev/null
+  fi
+  rm -f "$CONF" "$XDIR/config.new.json" "$CONF".bak-* "$ENVF".bak-*
+  # Tối ưu hệ thống
+  rm -f /etc/sysctl.d/99-neko.conf /etc/modules-load.d/neko.conf /etc/modprobe.d/neko-conntrack.conf /etc/security/limits.d/99-neko.conf \
+        /etc/systemd/system/xray.service.d/neko-limits.conf /etc/systemd/system/nginx.service.d/neko-limits.conf
+  rmdir /etc/systemd/system/xray.service.d /etc/systemd/system/nginx.service.d 2>/dev/null
+  systemctl daemon-reload 2>/dev/null; sysctl --system >/dev/null 2>&1
+  # ufw
+  local p
+  if command -v ufw >/dev/null; then for p in $(state_get UFW_PORTS); do ufw delete allow "$p/tcp" >/dev/null 2>&1; done; fi
+  # Tập tin của script
+  rm -f "$ENVF" "$SAVED" "$LINKS" "$STATE" /root/nginx-vpn.bak-* /root/nginx.conf.orig "$LOG" /tmp/neko-setup.log /etc/neko-check.conf \
+        /usr/local/bin/neko-check /usr/local/bin/neko-diag /usr/local/bin/neko-uuid /usr/local/bin/neko-uninstall
+  rm -rf "$SHARE"
+  echo; echo "${C_G}${C_B}✔ Đã gỡ toàn bộ những gì neko-setup đã cài.${C_0}"
+  cat << NOTE
+  Lưu ý:
+    - Bản ghi DNS, Cloudflare, CloudFront và chứng chỉ Origin của bạn không bị đụng tới.
+    - Một số giá trị kernel (BBR, fq...) giữ đến lần khởi động lại VPS tiếp theo.
+NOTE
 }
 
 # =============================================================================
@@ -1102,6 +1304,8 @@ parse_args() {
     case $1 in
       -c|--config) [ $# -ge 2 ] || die "$1 cần tên file"; CONFIG_FILE=$2; shift ;;
       -y|--yes)    ASSUME_YES=1 ;;
+      --uninstall|-u) MODE=uninstall ;;
+      --new-uuid)  MODE=newuuid; if [ $# -ge 2 ] && [[ $2 != -* ]]; then ARG_UUID=$2; shift; fi ;;
       -h|--help)   usage ;;
       *) die "Tham số không hợp lệ: $1 (xem -h)" ;;
     esac
@@ -1113,6 +1317,10 @@ main() {
   parse_args "$@"
   [ "$(id -u)" = 0 ] || die "Hãy chạy bằng root (sudo bash $0)"
   (: </dev/tty) 2>/dev/null && TTY_OK=1
+  case $MODE in
+    uninstall) do_uninstall; exit 0 ;;
+    newuuid)   do_new_uuid;  exit 0 ;;
+  esac
   WARN_FILE=$(mktemp)
 
   # Gợi ý từ file chỉ định, hoặc từ lần chạy trước
