@@ -471,7 +471,7 @@ stage_install_xray() {
     bash /tmp/xray-install.sh install
     command -v xray >/dev/null || die "Cài Xray thất bại"
   fi
-  xray version | head -1
+  xray version | sed -n 1p
   mkdir -p "$XDIR"
   # UUID, khoá REALITY và khoá VLESS Encryption: tạo một lần, các lần chạy sau giữ nguyên
   if [ ! -f "$ENVF" ]; then
@@ -669,8 +669,17 @@ DECOYEOF
 }
 
 # ----------------------------- Xray ------------------------------------------
+check_reality_target() {
+  local rt
+  rt=$(timeout 10 openssl s_client -connect "$RE_TARGET" -servername "$RE_SNI" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
+  [[ $rt == *"TLSv1.3"* ]] || warn "$RE_TARGET không bắt tay được TLS 1.3 từ VPS này, REALITY sẽ lỗi. Hãy chọn trang đích khác."
+  [[ ${rt,,} == *"alpn protocol: h2"* ]] || warn "$RE_TARGET không báo h2, nên chọn trang có hỗ trợ h2."
+  return 0
+}
+
 stage_configure_xray() {
   load_secrets
+  if enabled re; then check_reality_target; fi
   local sniff='"sniffing": { "enabled": true, "destOverride": ["http","tls","quic"], "routeOnly": true }'
   local INB=() p i
   for p in "${WS_PATHS[@]:-}"; do
@@ -832,7 +841,7 @@ SYSEOF
   printf '* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n' > /etc/security/limits.d/99-neko.conf
   systemctl daemon-reload
 
-  if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+  if command -v ufw >/dev/null && [[ $(ufw status 2>/dev/null) == *"Status: active"* ]]; then
     local p
     for p in $(listen_ports); do ufw allow "$p/tcp" >/dev/null; done
     for p in 8388/tcp 8388/udp 443/udp; do ufw delete allow "$p" >/dev/null 2>&1 || true; done
@@ -912,7 +921,7 @@ for s in xray nginx; do
   [ "$s" = nginx ] && [ -z "$NGX_PORTS" ] && continue
   [ "$(systemctl is-active $s 2>/dev/null)" = active ] && ok "$s đang chạy" || bad "$s không chạy"
 done
-for p in $NGX_PORTS $XRAY_PORTS; do ss -Hltn "sport = :$p" 2>/dev/null | grep -q . && ok "TCP $p đang nghe" || bad "TCP $p không nghe"; done
+for p in $NGX_PORTS $XRAY_PORTS; do [ -n "$(ss -Hltn "sport = :$p" 2>/dev/null)" ] && ok "TCP $p đang nghe" || bad "TCP $p không nghe"; done
 if [ -n "$NGX_PORTS" ]; then
   echo "== nginx -> Xray (trực tiếp trên VPS)"
   chk "trang mạo danh" 200 "$(code 5 -H "Host: $DECOY_HOST" http://127.0.0.1/)"
@@ -970,7 +979,7 @@ stage_verify() {
     [ "$(systemctl is-active "$s")" = active ] || die "Dịch vụ $s không chạy. Xem: journalctl -u $s -e --no-pager"
   done
   for p in $(listen_ports); do
-    for t in $(seq 1 15); do ss -Hltn "sport = :$p" 2>/dev/null | grep -q . && continue 2; sleep 1; done
+    for t in $(seq 1 15); do [ -n "$(ss -Hltn "sport = :$p" 2>/dev/null)" ] && continue 2; sleep 1; done
     die "Cổng $p chưa được lắng nghe sau 15 giây"
   done
   echo "Các dịch vụ và cổng đều hoạt động"
@@ -998,9 +1007,17 @@ stage_links() {
 # Khung chạy giai đoạn: hiệu ứng chờ + thanh tiến độ thật (theo số giai đoạn đã xong)
 # =============================================================================
 STAGE_TOTAL=11; STAGE_NO=0
-bar() { # bar đã_xong tổng
-  local d=$1 t=$2 w=22 f; f=$((d * w / t))
-  printf '[%s%s] %d/%d (%d%%)' "$(printf '%*s' "$f" '' | tr ' ' '#')" "$(printf '%*s' "$((w - f))" '' | tr ' ' '-')" "$d" "$t" "$((d * 100 / t))"
+bar() { # bar đã_xong tổng  ->  [####------] 3/11 27%
+  local d=$1 t=$2 w=10 f; f=$((d * w / t))
+  printf '[%s%s] %d/%d %d%%' "$(printf '%*s' "$f" '' | tr ' ' '#')" "$(printf '%*s' "$((w - f))" '' | tr ' ' '-')" "$d" "$t" "$((d * 100 / t))"
+}
+term_cols() { local c; c=$(tput cols 2>/dev/null || true); [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 20 ] && echo "$c" || echo 72; }
+# status_line TIỀN_TỐ TIÊU_ĐỀ THANH: chỉ nối thanh tiến độ nếu vừa một dòng (tránh xuống dòng trên màn hình hẹp)
+status_line() {
+  local pre=$1 title=$2 b=$3 cols vl; cols=$(term_cols)
+  vl() { local x; x=$(printf '%s' "$1" | sed $'s/\x1b\\[[0-9;]*m//g'); echo "${#x}"; }
+  if [ $(( $(vl "$pre") + ${#title} + $(vl "$b") + 4 )) -lt "$cols" ]; then printf '%s %s  %s' "$pre" "$title" "$b"
+  else printf '%s %s' "$pre" "$title"; fi
 }
 
 run_stage() { # run_stage "Mô tả" hàm
@@ -1011,7 +1028,7 @@ run_stage() { # run_stage "Mô tả" hàm
     ( "$@" ) >> "$LOG" 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
-      printf '\r\033[K  %s %s  %s' "${fr:$((i % 4)):1}" "$title" "$(bar $((STAGE_NO - 1)) "$STAGE_TOTAL")"
+      printf '\r\033[K%s' "$(status_line "  ${fr:$((i % 4)):1}" "$title" "$(bar $((STAGE_NO - 1)) "$STAGE_TOTAL")")"
       i=$((i + 1)); sleep 0.15
     done
     wait "$pid" && rc=0 || rc=$?
@@ -1021,7 +1038,7 @@ run_stage() { # run_stage "Mô tả" hàm
     ( "$@" ) >> "$LOG" 2>&1 && rc=0 || rc=$?
   fi
   if [ "$rc" = 0 ]; then
-    printf '  %s✔%s %s  %s%s%s\n' "$C_G" "$C_0" "$title" "$C_D" "$(bar "$STAGE_NO" "$STAGE_TOTAL")" "$C_0"
+    status_line "  ${C_G}✔${C_0}" "$title" "${C_D}$(bar "$STAGE_NO" "$STAGE_TOTAL")${C_0}"; echo
   else
     printf '  %s✘ %s — THẤT BẠI%s\n\n' "$C_R" "$title" "$C_0"
     echo "  ${C_B}Những dòng cuối của nhật ký:${C_0}"; tail -n 15 "$LOG" | sed 's/^/    /'
