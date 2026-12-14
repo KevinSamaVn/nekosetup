@@ -1,61 +1,57 @@
 #!/usr/bin/env bash
-# =============================================================================
-# neko-setup v6 — dựng node Xray đa giao thức trên VPS Ubuntu/Debian
-#
-# 7 cấu hình VLESS độc lập (cả 7 đều dùng VLESS Encryption), tự chọn cái nào cần cài:
-#   1) VLESS WEBSOCKET 80 ENCRYPTION CLOUDFRONT
-#   2) VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFRONT
-#   3) VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFLARE PROXY
-#   4) VLESS XHTTP 443 ENCRYPTION QUIC TLS PACKET-UP CLOUDFLARE PROXY
-#   5) VLESS XHTTP 8443 ENCRYPTION TLS CLOUDFLARE PROXY
-#   6) VLESS XHTTP 2443 ENCRYPTION REALITY
-#   7) VLESS TCP 2053 ENCRYPTION
-# Kèm: nginx + trang mạo danh, tối ưu giữ kết nối lâu dài, neko-check / neko-diag.
-#
-# Cách dùng:
-#   sudo bash neko-setup.sh                 # chọn cấu hình, nhập thông tin, xem lại rồi mới cài
-#   sudo bash neko-setup.sh -c file.conf    # nạp giá trị từ file (làm gợi ý)
-#   sudo bash neko-setup.sh -c file.conf -y # không hỏi, cài luôn (tự động hoá)
-#   sudo bash neko-setup.sh --new-uuid [UUID]  # đổi UUID của tất cả link, in link mới ngay
-#   sudo bash neko-setup.sh --uninstall        # gỡ toàn bộ những gì script đã cài (hỏi xác nhận)
-#   bash neko-setup.sh -h                   # xem trợ giúp
-# Sau khi cài có sẵn lệnh: neko-uuid, neko-uninstall, neko-check, neko-diag
-#
-# Yêu cầu: root; Cloudflare Origin cert nếu dùng cấu hình qua nginx
-#          (/etc/ssl/cloudflare/origin.pem + origin.key, đổi bằng NEKO_CERT_FILE / NEKO_KEY_FILE).
-#          Xray sẽ được tự cài nếu chưa có.
-# =============================================================================
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="6.0"
+VERSION="7.0"
 
-# ----------------------------- Hằng số hệ thống ------------------------------
 XDIR=/usr/local/etc/xray
 CONF=$XDIR/config.json
-ENVF=/root/neko-secrets.env          # UUID + khoá (giữ nguyên khi chạy lại)
-SAVED=/root/neko-setup.conf          # giá trị đã nhập (làm gợi ý cho lần chạy sau)
+ENVF=/root/neko-secrets.env
+SAVED=/root/neko-setup.conf
 LINKS=/root/neko-links.txt
 DECOY=/var/www/decoy
 LOG=${NEKO_LOG:-/var/log/neko-setup.log}
 CERT_FILE=${NEKO_CERT_FILE:-/etc/ssl/cloudflare/origin.pem}
 KEY_FILE=${NEKO_KEY_FILE:-/etc/ssl/cloudflare/origin.key}
-VLESS_ENC=${NEKO_VLESS_ENC:-1}       # 1 = bật VLESS Encryption cho cả 7 cấu hình (0 = tắt hết)
-CONN_IDLE=${NEKO_CONN_IDLE:-1800}    # giây giữ một kết nối không có dữ liệu (mặc định của Xray là 300)
-XPAD="100-1000"                      # xPaddingBytes của các cấu hình XHTTP (server và link phải khớp nhau)
+VLESS_ENC=${NEKO_VLESS_ENC:-1}
+CONN_IDLE=${NEKO_CONN_IDLE:-1800}
+XPAD="100-1000"
+POST_MS="10-20"
 STAMP=$(date +%Y%m%d-%H%M%S)
 
-# Cổng nội bộ 127.0.0.1 giữa nginx và Xray (10000-10199 được giữ riêng)
-PORT_XA=10001; PORT_XQ=10005; PORT_WS_BASE=10100
-CF_HTTPS_PORTS=" 443 2053 2083 2087 2096 8443 "   # cổng HTTPS Cloudflare Proxy hỗ trợ
+PORT_XA=10001; PORT_XQ=10005; PORT_CFQ=10007; PORT_WS_BASE=10100
+WS_ED=${NEKO_WS_ED:-2048}
+CF_IPS_BUILTIN="173.245.48.0/20
+103.21.244.0/22
+103.22.200.0/22
+103.31.4.0/22
+141.101.64.0/18
+108.162.192.0/18
+190.93.240.0/20
+188.114.96.0/20
+197.234.240.0/22
+198.41.128.0/17
+162.158.0.0/15
+104.16.0.0/13
+104.24.0.0/14
+172.64.0.0/13
+131.0.72.0/22
+2400:cb00::/32
+2606:4700::/32
+2803:f800::/32
+2405:b500::/32
+2405:8100::/32
+2a06:98c0::/29
+2c0f:f248::/32"
+BLOCK_QUIC=${NEKO_BLOCK_QUIC:-1}
+CF_HTTPS_PORTS=" 443 2053 2083 2087 2096 8443 "
 
-# ------------------------------ Bảng cấu hình --------------------------------
-# Mỗi khoá có kiểu kiểm tra: flag|host|addr|path|tpath|port|lport|wsport|target|name
 KEYSPEC=(
-  EN_CF80:flag EN_CF443:flag EN_WS:flag EN_XQ:flag EN_XA:flag EN_RE:flag EN_TCP:flag
+  EN_CF80:flag EN_CF443:flag EN_CFQ:flag EN_WS:flag EN_XQ:flag EN_XA:flag EN_RE:flag EN_TCP:flag
   CF_ORIGIN:host
   CF80_ADDR:addr  CF80_PORT:port  CF80_HOST:host  CF80_PATH:path  CF80_NAME:name
   CF443_ADDR:addr CF443_PORT:port CF443_HOST:host CF443_PATH:path CF443_SNI:host CF443_NAME:name
+  CFQ_ADDR:addr   CFQ_PORT:port   CFQ_HOST:host   CFQ_PATH:path   CFQ_SNI:host   CFQ_NAME:name
   WS_ADDR:addr    WS_PORT:wsport  WS_HOST:host    WS_PATH:path    WS_SNI:host    WS_NAME:name
   XQ_ADDR:addr    XQ_PORT:wsport  XQ_HOST:host    XQ_PATH:path    XQ_SNI:host    XQ_NAME:name
   XA_ADDR:addr    XA_PORT:lport   XA_HOST:host    XA_PATH:path    XA_SNI:host    XA_NAME:name
@@ -64,13 +60,13 @@ KEYSPEC=(
 )
 for _s in "${KEYSPEC[@]}"; do printf -v "${_s%%:*}" '%s' ""; done
 
-CFG_IDS=(cf80 cf443 ws xq xa re tcp)
-# Tên mặc định của từng cấu hình (theo cổng đang chọn); cũng là tên hiện trong app (phần sau dấu # của link)
+CFG_IDS=(cf80 cf443 cfq ws xq xa re tcp)
 default_name() {
   local e=" ENCRYPTION"; [ "$VLESS_ENC" = 1 ] || e=""
   case $1 in
     cf80)  echo "VLESS WEBSOCKET ${CF80_PORT:-80}$e CLOUDFRONT" ;;
     cf443) echo "VLESS WEBSOCKET ${CF443_PORT:-443}$e TLS CLOUDFRONT" ;;
+    cfq)   echo "VLESS XHTTP ${CFQ_PORT:-443}$e QUIC TLS PACKET-UP CLOUDFRONT" ;;
     ws)    echo "VLESS WEBSOCKET ${WS_PORT:-443}$e TLS CLOUDFLARE PROXY" ;;
     xq)    echo "VLESS XHTTP ${XQ_PORT:-443}$e QUIC TLS PACKET-UP CLOUDFLARE PROXY" ;;
     xa)    echo "VLESS XHTTP ${XA_PORT:-8443}$e TLS CLOUDFLARE PROXY" ;;
@@ -82,6 +78,7 @@ cfg_name() { local v="${1^^}_NAME"; if [ -n "${!v:-}" ]; then echo "${!v}"; else
 cfg_spec() { case $1 in
   cf80)  echo "CF_ORIGIN:host CF80_ADDR:addr CF80_PORT:port CF80_HOST:host CF80_PATH:path CF80_NAME:name" ;;
   cf443) echo "CF_ORIGIN:host CF443_ADDR:addr CF443_PORT:port CF443_HOST:host CF443_PATH:path CF443_SNI:host CF443_NAME:name" ;;
+  cfq)   echo "CF_ORIGIN:host CFQ_ADDR:addr CFQ_PORT:port CFQ_HOST:host CFQ_PATH:path CFQ_SNI:host CFQ_NAME:name" ;;
   ws)    echo "WS_ADDR:addr WS_PORT:wsport WS_HOST:host WS_PATH:path WS_SNI:host WS_NAME:name" ;;
   xq)    echo "XQ_ADDR:addr XQ_PORT:wsport XQ_HOST:host XQ_PATH:path XQ_SNI:host XQ_NAME:name" ;;
   xa)    echo "XA_ADDR:addr XA_PORT:lport XA_HOST:host XA_PATH:path XA_SNI:host XA_NAME:name" ;;
@@ -89,30 +86,57 @@ cfg_spec() { case $1 in
   tcp)   echo "TCP_ADDR:addr TCP_PORT:lport TCP_HOST:host TCP_PATH:tpath TCP_NAME:name" ;;
 esac; }
 enabled() { local v="EN_${1^^}"; [ "${!v:-0}" = 1 ]; }
-has_cf()    { enabled cf80 || enabled cf443; }
+has_cf()    { enabled cf80 || enabled cf443 || enabled cfq; }
 has_nginx() { has_cf || enabled ws || enabled xq || enabled xa; }
 kind_of()   { local s; for s in "${KEYSPEC[@]}"; do [ "${s%%:*}" = "$1" ] && { echo "${s##*:}"; return; }; done; return 0; }
 
 ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""
-STATE=/etc/neko-setup.state          # ghi lại những gì script đã tự cài (để gỡ đúng)
+STATE=/etc/neko-setup.state
 SHARE=/usr/local/share/neko
 IS_TTY=0; [ -t 1 ] && IS_TTY=1
 WARN_FILE=""
+NEKO_TMP=(); ECHO_OFF=0; CERT_PASTED=0
+on_exit() {
+  [ "$BASHPID" = "$$" ] || return 0
+  if [ "$ECHO_OFF" = 1 ]; then stty echo </dev/tty 2>/dev/null || true; fi
+  local f; for f in "${NEKO_TMP[@]:-}" "$WARN_FILE"; do [ -z "$f" ] || rm -f "$f"; done
+  return 0
+}
+trap on_exit EXIT
 
-# =============================================================================
-# Tiện ích hiển thị
-# =============================================================================
 if [ "$IS_TTY" = 1 ]; then C_B=$'\e[1m'; C_G=$'\e[32m'; C_R=$'\e[31m'; C_Y=$'\e[33m'; C_D=$'\e[2m'; C_C=$'\e[36m'; C_0=$'\e[0m'
 else C_B=""; C_G=""; C_R=""; C_Y=""; C_D=""; C_C=""; C_0=""; fi
 die()     { echo "${C_R}LỖI:${C_0} $*" >&2; exit 1; }
 warn()    { echo "${C_Y}CẢNH BÁO:${C_0} $*" >&2; [ -z "$WARN_FILE" ] || echo "$*" >> "$WARN_FILE"; return 0; }
 section() { printf '\n%s== %s ==%s\n' "$C_B" "$1" "$C_0"; }
 hint()    { printf '      %s%s%s\n' "$C_D" "$1" "$C_0"; }
-usage()   { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0; }
+usage() {
+  cat << USAGE
+neko-setup v$VERSION — cài node Xray đa giao thức (8 cấu hình VLESS) trên VPS Ubuntu/Debian
 
-# =============================================================================
-# Kiểm tra và chuẩn hoá dữ liệu nhập
-# =============================================================================
+  1) VLESS WEBSOCKET 80 ENCRYPTION CLOUDFRONT
+  2) VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFRONT
+  3) VLESS XHTTP 443 ENCRYPTION QUIC TLS PACKET-UP CLOUDFRONT
+  4) VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFLARE PROXY
+  5) VLESS XHTTP 443 ENCRYPTION QUIC TLS PACKET-UP CLOUDFLARE PROXY
+  6) VLESS XHTTP 8443 ENCRYPTION TLS CLOUDFLARE PROXY
+  7) VLESS XHTTP 2443 ENCRYPTION REALITY
+  8) VLESS TCP 2053 ENCRYPTION
+
+Cách dùng:
+  sudo bash neko-setup.sh                     cài đặt (nhập Origin Certificate, chọn cấu hình, xem lại rồi mới cài)
+  sudo bash neko-setup.sh -c file.conf        nạp giá trị từ file làm gợi ý
+  sudo bash neko-setup.sh -c file.conf -y     không hỏi, cài luôn
+  sudo bash neko-setup.sh --cert              nhập lại Origin Certificate (ví dụ khi đổi tên miền)
+  sudo bash neko-setup.sh --new-uuid [UUID]   đổi UUID của tất cả link, in link mới ngay
+  sudo bash neko-setup.sh --uninstall [-y]    gỡ toàn bộ những gì script đã cài
+  bash neko-setup.sh -h                       xem trợ giúp
+
+Sau khi cài có sẵn lệnh: neko-check, neko-diag, neko-cert, neko-uuid, neko-uninstall
+USAGE
+  exit 0
+}
+
 RE_DOMAIN='^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
 RE_IPV4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
@@ -124,7 +148,7 @@ is_ipv4() {
   for x in "${o[@]}"; do [ "$((10#$x))" -le 255 ] || return 1; done
 }
 
-normalize() { # normalize KIỂU GIÁ_TRỊ
+normalize() {
   case $1 in
     host|addr|target) printf '%s' "${2,,}" ;;
     path|tpath) local p=$2; while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p=${p%/}; done; printf '%s' "$p" ;;
@@ -132,7 +156,7 @@ normalize() { # normalize KIỂU GIÁ_TRỊ
   esac
 }
 
-validate() { # validate KIỂU GIÁ_TRỊ -> in lý do lỗi ra stdout nếu sai
+validate() {
   local k=$1 v=$2
   case $k in
     flag)   [[ $v =~ ^[01]$ ]] || { echo "phải là 0 hoặc 1"; return 1; } ;;
@@ -160,7 +184,6 @@ validate() { # validate KIỂU GIÁ_TRỊ -> in lý do lỗi ra stdout nếu sai
   esac
 }
 
-# Kiểm tra giá trị của các cấu hình ĐÃ CHỌN và các ràng buộc chéo. Trả về 1 nếu có lỗi.
 validate_all() {
   local id s var kind val msg bad=0 any=0
   for id in "${CFG_IDS[@]}"; do
@@ -169,7 +192,7 @@ validate_all() {
     for s in $(cfg_spec "$id"); do
       var=${s%%:*}; kind=${s##*:}; val=${!var:-}
       if [ -z "$val" ]; then
-        [ "$kind" = name ] && continue   # tên để trống = dùng tên mặc định
+        [ "$kind" = name ] && continue
         echo "  ${C_R}✗${C_0} [$(cfg_name "$id")] $var: chưa có giá trị"; bad=1; continue
       fi
       if ! msg=$(validate "$kind" "$val"); then echo "  ${C_R}✗${C_0} [$(cfg_name "$id")] $var=\"$val\": $msg"; bad=1; fi
@@ -178,11 +201,9 @@ validate_all() {
   [ "$any" = 1 ] || { echo "  ${C_R}✗${C_0} Chưa chọn cấu hình VLESS nào"; return 1; }
   [ "$bad" = 0 ] || return 1
 
-  # Các cổng mà máy chủ lắng nghe phải khác nhau
   local seen=" " ports=() p label
   enabled ws  && ports+=("WS_PORT:$WS_PORT")
   enabled xa  && ports+=("XA_PORT:$XA_PORT")
-  # WS và XHTTP QUIC có thể cùng cổng 443 (nginx tách theo Host/path); các trường hợp khác không được trùng
   if enabled xq && ! { enabled ws && [ "$XQ_PORT" = 443 ] && [ "$WS_PORT" = 443 ]; }; then ports+=("XQ_PORT:$XQ_PORT"); fi
   enabled re  && ports+=("RE_PORT:$RE_PORT")
   enabled tcp && ports+=("TCP_PORT:$TCP_PORT")
@@ -192,26 +213,33 @@ validate_all() {
     if [[ $seen == *" $val "* ]]; then echo "  ${C_R}✗${C_0} Cổng $val bị dùng cho hai cấu hình khác nhau ($label)"; bad=1; fi
     seen+="$val "
   done
-  # Host Cloudflare Proxy (mây cam) không được trùng tên miền của CloudFront (Origin phải để mây xám)
-  local h id2 hv
+  local h id2 hv cfh=()
+  if enabled cf80; then cfh+=("$CF80_HOST"); fi
+  if enabled cf443; then cfh+=("$CF443_HOST"); fi
+  if enabled cfq; then cfh+=("$CFQ_HOST"); fi
   if has_cf; then
     for id2 in ws xq xa; do
       enabled "$id2" || continue
       hv="${id2^^}_HOST"
-      for h in "$CF_ORIGIN" "$CF80_HOST" "$CF443_HOST"; do
+      for h in "$CF_ORIGIN" "${cfh[@]}"; do
         [ -z "$h" ] || [ "$h" != "${!hv}" ] || { echo "  ${C_R}✗${C_0} [$(cfg_name "$id2")] Host ${!hv} không được trùng Origin/Host của CloudFront (Origin để mây xám, host Cloudflare Proxy phải mây cam)"; bad=1; }
       done
     done
   fi
   if has_cf; then
-    for h in "$CF80_HOST" "$CF443_HOST"; do
+    for h in "${cfh[@]}"; do
       [ -z "$h" ] || [ "$h" != "$CF_ORIGIN" ] || { echo "  ${C_R}✗${C_0} Host CloudFront ($h) không được trùng Origin"; bad=1; }
     done
+  fi
+  if enabled cfq && [ "$CFQ_PORT" != 443 ]; then
+    echo "  ${C_R}✗${C_0} [$(cfg_name cfq)] Port $CFQ_PORT: CloudFront chỉ nhận HTTP/3 (QUIC) ở cổng 443, hãy đặt 443"; bad=1
+  fi
+  if has_nginx && ! cert_ok; then
+    echo "  ${C_R}✗${C_0} Chưa có Origin Certificate hợp lệ ($(cert_check "$CERT_FILE" "$KEY_FILE" || true)). Các cấu hình 1-6 cần chứng chỉ này"; bad=1
   fi
   if enabled xq && [ "$XQ_PORT" != 443 ]; then
     echo "  ${C_R}✗${C_0} [$(cfg_name xq)] Port $XQ_PORT: Cloudflare chỉ nhận HTTP/3 (QUIC) ở cổng 443, hãy đặt 443"; bad=1
   fi
-  # Cảnh báo (không chặn)
   for p in "ws:$WS_PORT" "xa:$XA_PORT" "xq:$XQ_PORT"; do
     enabled "${p%%:*}" || continue
     [[ $CF_HTTPS_PORTS == *" ${p##*:} "* ]] || warn "Cổng ${p##*:} (${p%%:*}) không nằm trong danh sách cổng HTTPS Cloudflare Proxy hỗ trợ (443, 2053, 2083, 2087, 2096, 8443)"
@@ -219,9 +247,6 @@ validate_all() {
   return $bad
 }
 
-# =============================================================================
-# Nhập liệu tương tác
-# =============================================================================
 detect_ip() {
   local ip u
   for u in https://api.ipify.org https://ifconfig.me https://ipv4.icanhazip.com; do
@@ -231,15 +256,13 @@ detect_ip() {
   is_ipv4 "${ip:-x}" && echo "$ip" || true
 }
 
-# field BIẾN KIỂU "Nhãn" "Giải thích" ["mặc định"]
-# Ở chế độ Nhanh: ô đã có giá trị (hoặc có mặc định) được áp dụng luôn, chỉ hỏi ô còn trống.
 field() {
   local var=$1 kind=$2 label=$3 desc=$4 def=${5:-} cur ans msg
   cur=${!var:-}; [ -n "$cur" ] || cur=$def
   cur=$(normalize "$kind" "$cur")
   if [ "$QUICK" = 1 ] && [ -n "$cur" ] && validate "$kind" "$cur" >/dev/null; then
     printf -v "$var" '%s' "$cur"
-    local pad=$((25 - ${#label})); [ "$pad" -ge 1 ] || pad=1   # căn cột theo số ký tự (printf đếm byte, lệch với tiếng Việt)
+    local pad=$((25 - ${#label})); [ "$pad" -ge 1 ] || pad=1
     printf '    • %s%*s%s%s%s\n' "$label" "$pad" "" "$C_C" "$cur" "$C_0"
     return
   fi
@@ -256,7 +279,7 @@ field() {
   done
 }
 
-cfg_header() { # cfg_header số "Tên"
+cfg_header() {
   printf '\n  %s[%s] %s%s\n' "$C_B$C_G" "$1" "$2" "$C_0"
 }
 
@@ -266,7 +289,7 @@ collect_cf80() {
   field CF80_PORT port "Port" "Cổng kết nối của app (CloudFront nhận HTTP ở cổng 80)" "80"
   field CF80_HOST host "WebSocket Host" "Tên miền distribution bạn đã tạo, dạng dxxxx.cloudfront.net"
   field CF80_PATH path "WebSocket Path" "Đường dẫn WebSocket, phải khớp phía server" "/nekopat"
-  field CF_ORIGIN host "Origin (dùng chung 2 cấu hình CloudFront)" "Tên miền đặt làm Origin trong CloudFront; phải trỏ về IP VPS này, nên để mây XÁM"
+  field CF_ORIGIN host "Origin (dùng chung các cấu hình CloudFront)" "Tên miền đặt làm Origin trong CloudFront; phải trỏ về IP VPS này, nên để mây XÁM"
   field CF80_NAME name "Tên cấu hình" "Tên hiện trong app (phần sau dấu # của link)" "$(default_name cf80)"
 }
 collect_cf443() {
@@ -276,11 +299,25 @@ collect_cf443() {
   field CF443_HOST host "WebSocket Host" "Tên miền distribution bạn đã tạo, dạng dxxxx.cloudfront.net"
   field CF443_PATH path "WebSocket Path" "Đường dẫn WebSocket, phải khớp phía server" "/nekopat"
   field CF443_SNI host "SNI" "Để trống = dùng luôn WebSocket Host" "$CF443_HOST"
-  field CF_ORIGIN host "Origin (dùng chung 2 cấu hình CloudFront)" "Tên miền đặt làm Origin trong CloudFront; phải trỏ về IP VPS này"
+  field CF_ORIGIN host "Origin (dùng chung các cấu hình CloudFront)" "Tên miền đặt làm Origin trong CloudFront; phải trỏ về IP VPS này"
   field CF443_NAME name "Tên cấu hình" "Tên hiện trong app (phần sau dấu # của link)" "$(default_name cf443)"
 }
+collect_cfq() {
+  cfg_header 3 "$(cfg_name cfq)"
+  field CFQ_ADDR addr "Address" "Tên miền/IP app kết nối tới. Phải phân giải ra IP của CloudFront" "${CF80_ADDR:-${CF443_ADDR:-url.e.tiktok.com}}"
+  field CFQ_PORT port "Port" "CloudFront chỉ nhận HTTP/3 (QUIC) ở cổng 443, nên phải là 443" "443"
+  local dh=""
+  if enabled cf443; then dh=$CF443_HOST; fi
+  if [ -z "$dh" ] && enabled cf80; then dh=$CF80_HOST; fi
+  field CFQ_HOST host "XHTTP Host" "Tên miền distribution bạn đã tạo, dạng dxxxx.cloudfront.net" "$dh"
+  field CFQ_PATH path "XHTTP Path" "Đường dẫn XHTTP. Có thể trùng path WebSocket của CloudFront, nginx tách theo path" "${CF80_PATH:-${CF443_PATH:-/nekopat}}"
+  field CFQ_SNI host "SNI" "Để trống = dùng luôn XHTTP Host" "$CFQ_HOST"
+  field CF_ORIGIN host "Origin (dùng chung các cấu hình CloudFront)" "Tên miền đặt làm Origin trong CloudFront; phải trỏ về IP VPS này, nên để mây XÁM"
+  field CFQ_NAME name "Tên cấu hình" "Tên hiện trong app (phần sau dấu # của link)" "$(default_name cfq)"
+  hint "App nói HTTP/3 (QUIC) với CloudFront, chế độ packet-up. CloudFront: bật HTTP/3, Allowed HTTP methods có POST, Response timeout 60"
+}
 collect_ws() {
-  cfg_header 3 "$(cfg_name ws)"
+  cfg_header 4 "$(cfg_name ws)"
   field WS_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
   field WS_PORT wsport "Port" "Cổng nginx lắng nghe và cũng là cổng trong link" "443"
   field WS_HOST host "WebSocket Host" "Tên miền đã bật Cloudflare Proxy (mây CAM) và trỏ về IP VPS"
@@ -289,7 +326,7 @@ collect_ws() {
   field WS_NAME name "Tên cấu hình" "Tên hiện trong app (phần sau dấu # của link)" "$(default_name ws)"
 }
 collect_xq() {
-  cfg_header 4 "$(cfg_name xq)"
+  cfg_header 5 "$(cfg_name xq)"
   field XQ_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
   field XQ_PORT wsport "Port" "Cổng trong link. Cloudflare chỉ nhận HTTP/3 (QUIC) ở cổng 443, nên phải là 443" "443"
   field XQ_HOST host "XHTTP Host" "Tên miền đã bật Cloudflare Proxy (mây CAM). Có thể trùng host WS, nginx tách theo path"
@@ -299,7 +336,7 @@ collect_xq() {
   hint "App nói HTTP/3 (QUIC) với Cloudflare, chế độ packet-up. Cloudflare: bật Speed > Settings > HTTP/3. VPS không cần mở UDP"
 }
 collect_xa() {
-  cfg_header 5 "$(cfg_name xa)"
+  cfg_header 6 "$(cfg_name xa)"
   field XA_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
   field XA_PORT lport "Port" "Cổng nginx lắng nghe và cũng là cổng trong link" "8443"
   field XA_HOST host "XHTTP Host" "Tên miền đã bật Cloudflare Proxy (mây CAM) và trỏ về IP VPS"
@@ -309,7 +346,7 @@ collect_xa() {
   hint "App dùng HTTP/2, chế độ packet-up (chế độ duy nhất qua được Cloudflare ở cổng khác 443)"
 }
 collect_re() {
-  cfg_header 6 "$(cfg_name re)"
+  cfg_header 7 "$(cfg_name re)"
   field RE_ADDR addr "Address" "Tên miền để mây XÁM (DNS-only) hoặc IP công khai của VPS" "$PUBLIC_IP"
   field RE_PORT lport "Port" "Cổng Xray lắng nghe trực tiếp" "2443"
   field RE_HOST host "XHTTP Host" "Giá trị host trong link REALITY" "ybb.softbank.jp"
@@ -319,7 +356,7 @@ collect_re() {
   field RE_NAME name "Tên cấu hình" "Tên hiện trong app (phần sau dấu # của link)" "$(default_name re)"
 }
 collect_tcp() {
-  cfg_header 7 "$(cfg_name tcp)"
+  cfg_header 8 "$(cfg_name tcp)"
   field TCP_ADDR addr "Address" "Tên miền để mây XÁM (DNS-only) hoặc IP công khai của VPS" "$PUBLIC_IP"
   field TCP_PORT lport "Port" "Cổng Xray lắng nghe trực tiếp" "2053"
   field TCP_HOST host "HTTP Host" "Giá trị Host trong header HTTP giả" "ybb.softbank.jp"
@@ -328,7 +365,7 @@ collect_tcp() {
 }
 
 select_configs() {
-  section "Bước 1: chọn cấu hình VLESS cần cài"
+  section "Bước 2: chọn cấu hình VLESS cần cài"
   local i=0 id mark any=0 ans tok
   for id in "${CFG_IDS[@]}"; do enabled "$id" && any=1; done
   if [ "$any" = 0 ]; then for id in "${CFG_IDS[@]}"; do printf -v "EN_${id^^}" 1; done; fi
@@ -338,31 +375,31 @@ select_configs() {
 MENU
   for id in "${CFG_IDS[@]}"; do
     i=$((i+1))
-    case $i in 3) printf '\n  %s2. CLOUDFLARE PROXY%s %s(mây CAM, tên miền trỏ về VPS)%s\n' "$C_B" "$C_0" "$C_D" "$C_0" ;;
-               6) printf '\n  %s3. CLOUDFLARE DNS-ONLY%s %s(mây XÁM, kết nối thẳng tới VPS)%s\n' "$C_B" "$C_0" "$C_D" "$C_0" ;; esac
+    case $i in 4) printf '\n  %s2. CLOUDFLARE PROXY%s %s(mây CAM, tên miền trỏ về VPS)%s\n' "$C_B" "$C_0" "$C_D" "$C_0" ;;
+               7) printf '\n  %s3. CLOUDFLARE DNS-ONLY%s %s(mây XÁM, kết nối thẳng tới VPS)%s\n' "$C_B" "$C_0" "$C_D" "$C_0" ;; esac
     enabled "$id" && mark="${C_G}[x]${C_0}" || mark="[ ]"
     printf '    %s %d) %s\n' "$mark" "$i" "$(cfg_name "$id")"
   done
   echo
   while :; do
-    read -r -p "  ▸ Nhập số cấu hình cần cài, cách nhau bằng dấu phẩy (ví dụ 1,2,6), 'all' = tất cả, Enter = giữ như trên: " ans </dev/tty || die "Không đọc được dữ liệu nhập"
+    read -r -p "  ▸ Nhập số cấu hình cần cài, cách nhau bằng dấu phẩy (ví dụ 1,3,7), 'all' = tất cả, Enter = giữ như trên: " ans </dev/tty || die "Không đọc được dữ liệu nhập"
     ans=$(trim "${ans,,}"); ans=${ans// /}
     [ -n "$ans" ] || return 0
     if [ "$ans" = all ]; then for id in "${CFG_IDS[@]}"; do printf -v "EN_${id^^}" 1; done; return 0; fi
     local ok=1 picked=()
     IFS=, read -ra toks <<< "$ans"
-    for tok in "${toks[@]}"; do [[ $tok =~ ^[1-7]$ ]] || { ok=0; break; }; picked+=("$tok"); done
+    for tok in "${toks[@]}"; do [[ $tok =~ ^[1-8]$ ]] || { ok=0; break; }; picked+=("$tok"); done
     if [ "$ok" = 1 ] && [ "${#picked[@]}" -gt 0 ]; then
       for id in "${CFG_IDS[@]}"; do printf -v "EN_${id^^}" 0; done
       for tok in "${picked[@]}"; do printf -v "EN_${CFG_IDS[$((tok-1))]^^}" 1; done
       return 0
     fi
-    echo "    ${C_R}✗ Chỉ nhập các số từ 1 đến 7, cách nhau bằng dấu phẩy${C_0}"
+    echo "    ${C_R}✗ Chỉ nhập các số từ 1 đến 8, cách nhau bằng dấu phẩy${C_0}"
   done
 }
 
 select_mode() {
-  section "Bước 2: chọn cách nhập thông tin"
+  section "Bước 3: chọn cách nhập thông tin"
   cat << MODE
 
     1) Nhanh      — dùng giá trị mặc định, chỉ hỏi những mục bắt buộc (tên miền của bạn)
@@ -378,15 +415,15 @@ MODE
 }
 
 collect_inputs() {
-  # Tên đang bằng tên mặc định thì xoá, để khi đổi cổng (nhập lại) tên mặc định đi theo cổng mới
   local id v
   for id in "${CFG_IDS[@]}"; do v="${id^^}_NAME"; [ "${!v:-}" != "$(default_name "$id")" ] || printf -v "$v" '%s' ""; done
   select_configs
   select_mode
-  section "Bước 3: nhập thông tin từng cấu hình"
+  section "Bước 4: nhập thông tin từng cấu hình"
   [ "$QUICK" = 0 ] || hint "Chế độ Nhanh: mục có giá trị mặc định được áp dụng luôn (hiện màu xanh), bạn chỉ cần nhập mục bắt buộc."
   enabled cf80  && collect_cf80
   enabled cf443 && collect_cf443
+  enabled cfq   && collect_cfq
   enabled ws    && collect_ws
   enabled xq    && collect_xq
   enabled xa    && collect_xa
@@ -404,6 +441,7 @@ show_summary() {
     case $id in
       cf80)  echo "     address=$CF80_ADDR  port=$CF80_PORT  host=$CF80_HOST  path=$CF80_PATH  origin=$CF_ORIGIN" ;;
       cf443) echo "     address=$CF443_ADDR  port=$CF443_PORT  host=$CF443_HOST  path=$CF443_PATH  sni=$CF443_SNI  origin=$CF_ORIGIN" ;;
+      cfq)   echo "     address=$CFQ_ADDR  port=$CFQ_PORT  host=$CFQ_HOST  path=$CFQ_PATH  sni=$CFQ_SNI  alpn=h3  mode=packet-up  origin=$CF_ORIGIN" ;;
       ws)    echo "     address=$WS_ADDR  port=$WS_PORT  host=$WS_HOST  path=$WS_PATH  sni=$WS_SNI" ;;
       xq)    echo "     address=$XQ_ADDR  port=$XQ_PORT  host=$XQ_HOST  path=$XQ_PATH  sni=$XQ_SNI  alpn=h3  mode=packet-up" ;;
       xa)    echo "     address=$XA_ADDR  port=$XA_PORT  host=$XA_HOST  path=$XA_PATH  sni=$XA_SNI  alpn=h2  mode=packet-up" ;;
@@ -411,26 +449,22 @@ show_summary() {
       tcp)   echo "     address=$TCP_ADDR  port=$TCP_PORT  host=$TCP_HOST  path=$TCP_PATH" ;;
     esac
   done
-  if [ "$VLESS_ENC" = 1 ]; then echo; echo "  ${C_D}Cả 7 cấu hình dùng VLESS Encryption; XHTTP thêm xPaddingBytes $XPAD.${C_0}"; fi
-  # Cảnh báo sớm nếu address của CloudFront chưa phân giải được
+  if [ "$VLESS_ENC" = 1 ]; then echo; echo "  ${C_D}Tất cả cấu hình dùng VLESS Encryption; XHTTP thêm xPaddingBytes $XPAD.${C_0}"; fi
   local a
-  for a in $(enabled cf80 && echo "$CF80_ADDR"; enabled cf443 && echo "$CF443_ADDR"); do
+  for a in $(enabled cf80 && echo "$CF80_ADDR"; enabled cf443 && echo "$CF443_ADDR"; enabled cfq && echo "$CFQ_ADDR"); do
     getent ahostsv4 "$a" >/dev/null 2>&1 || warn "$a chưa phân giải được từ VPS này, link CloudFront sẽ không chạy nếu tên này không trỏ tới IP CloudFront"
   done
+  cert_coverage_check
   return 0
 }
 
-# =============================================================================
-# Đọc / lưu cấu hình
-# =============================================================================
-load_config() { # chỉ nhận KHOÁ=GIÁ_TRỊ trong bảng KEYSPEC, không thực thi file
+load_config() {
   local f=$1 line key val kind legacy=0
   [ -r "$f" ] || die "Không đọc được file cấu hình: $f"
   while IFS= read -r line || [ -n "$line" ]; do
     line=$(trim "$line"); [[ -z $line || $line == \#* || $line != *=* ]] && continue
     key=${line%%=*}; val=${line#*=}; val=$(trim "$val")
     val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
-    # Bản v5: ô số 4 là stream-up (XS_*), nay là XHTTP QUIC (XQ_*); cổng không chuyển sang vì QUIC cần 443
     case $key in EN_XS) key=EN_XQ; legacy=1 ;; XS_ADDR|XS_HOST|XS_PATH|XS_SNI) key=XQ_${key#XS_} ;; esac
     kind=$(kind_of "$key"); [ -n "$kind" ] || continue
     printf -v "$key" '%s' "$(normalize "$kind" "$val")"
@@ -444,17 +478,14 @@ save_config() {
     local s k v id
     for s in "${KEYSPEC[@]}"; do
       k=${s%%:*}; v=${!k:-}
-      if [ "${s##*:}" = name ]; then id=${k%_NAME}; [ "$v" != "$(default_name "${id,,}")" ] || v=""; fi  # tên mặc định: để trống
+      if [ "${s##*:}" = name ]; then id=${k%_NAME}; [ "$v" != "$(default_name "${id,,}")" ] || v=""; fi
       printf '%s="%s"\n' "$k" "$v"
     done; } > "$SAVED"
   chmod 600 "$SAVED"
 }
 
-# =============================================================================
-# Đường đi WebSocket dùng chung: mỗi path WS khác nhau có một inbound riêng (cổng nội bộ riêng).
-# =============================================================================
 WS_PATHS=(); CF_HOSTS=()
-uniq_add() { # uniq_add MẢNG GIÁ_TRỊ
+uniq_add() {
   local -n arr=$1; local x
   for x in "${arr[@]:-}"; do [ "$x" = "$2" ] && return 0; done
   arr+=("$2")
@@ -463,14 +494,14 @@ compute_routes() {
   WS_PATHS=(); CF_HOSTS=()
   enabled cf80  && { uniq_add WS_PATHS "$CF80_PATH";  uniq_add CF_HOSTS "$CF80_HOST"; }
   enabled cf443 && { uniq_add WS_PATHS "$CF443_PATH"; uniq_add CF_HOSTS "$CF443_HOST"; }
+  enabled cfq   && uniq_add CF_HOSTS "$CFQ_HOST"
   enabled ws    && uniq_add WS_PATHS "$WS_PATH"
   return 0
 }
 path_idx() { local i; for i in "${!WS_PATHS[@]}"; do [ "${WS_PATHS[$i]}" = "$1" ] && { echo "$i"; return; }; done; }
 ws_port() { echo $((PORT_WS_BASE + $(path_idx "$1"))); }
-xh_port() { case $1 in xq) echo "$PORT_XQ" ;; xa) echo "$PORT_XA" ;; esac; }
+xh_port() { case $1 in xq) echo "$PORT_XQ" ;; xa) echo "$PORT_XA" ;; cfq) echo "$PORT_CFQ" ;; esac; }
 
-# Mã hoá phần trăm từng byte (an toàn với tiếng Việt) cho tên cấu hình và tham số extra của link
 urlenc() {
   local LC_ALL=C s=$1 out="" c i
   for ((i = 0; i < ${#s}; i++)); do
@@ -480,21 +511,181 @@ urlenc() {
   printf '%s' "$out"
 }
 
-# =============================================================================
-# Ghi nhận thứ script đã cài (phục vụ gỡ cài đặt)
-# =============================================================================
 state_get() { [ -f "$STATE" ] || return 0; grep -m1 "^$1=" "$STATE" | cut -d= -f2- || true; }
 state_once() { touch "$STATE"; grep -q "^$1=" "$STATE" 2>/dev/null || echo "$1=$2" >> "$STATE"; }
 state_set()  { touch "$STATE"; sed -i "/^$1=/d" "$STATE"; echo "$1=$2" >> "$STATE"; }
-state_add_port() { # state_add_port CỔNG: thêm vào danh sách cổng script đã mở trên ufw
+cert_pub() {
+  if [ "$1" = cert ]; then openssl x509 -in "$2" -noout -pubkey 2>/dev/null || true
+  else openssl pkey -in "$2" -pubout 2>/dev/null || true; fi
+}
+cert_check() {
+  [ -s "$1" ] && [ -s "$2" ] || { echo "chưa có file $1 / $2"; return 1; }
+  openssl x509 -in "$1" -noout >/dev/null 2>&1 || { echo "không đọc được chứng chỉ $1"; return 1; }
+  openssl pkey -in "$2" -noout >/dev/null 2>&1 || { echo "không đọc được Private Key $2"; return 1; }
+  local a b; a=$(cert_pub cert "$1"); b=$(cert_pub key "$2")
+  [ -n "$a" ] && [ "$a" = "$b" ] || { echo "Private Key không khớp với chứng chỉ"; return 1; }
+  openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1 || { echo "chứng chỉ đã hết hạn"; return 1; }
+  return 0
+}
+cert_ok() { cert_check "$CERT_FILE" "$KEY_FILE" >/dev/null; }
+cert_names() { openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | sed 's/^DNS://' | tr '\n' ' ' || true; }
+cert_end() { openssl x509 -in "$1" -noout -enddate 2>/dev/null | cut -d= -f2 || true; }
+cert_covers() { [[ $(openssl x509 -in "$1" -noout -checkhost "$2" 2>/dev/null || true) == *"does match"* ]]; }
+cert_hosts() {
+  local hs=()
+  if enabled ws; then uniq_add hs "$WS_HOST"; fi
+  if enabled xq; then uniq_add hs "$XQ_HOST"; fi
+  if enabled xa; then uniq_add hs "$XA_HOST"; fi
+  echo "${hs[*]:-}"
+}
+cert_coverage_check() {
+  local h
+  cert_ok || return 0
+  for h in $(cert_hosts); do
+    cert_covers "$CERT_FILE" "$h" || warn "Origin Certificate không có tên miền $h (chứng chỉ hiện có: $(cert_names "$CERT_FILE")). Cloudflare sẽ báo lỗi 526 ở chế độ Full (strict): tạo chứng chỉ trong zone của $h rồi chạy sudo neko-cert"
+  done
+  return 0
+}
+
+PEM_BUF=""
+read_pem() {
+  local line got=0 blank=0 re_end='-----END [A-Z0-9 ]+-----$'
+  PEM_BUF=""
+  while IFS= read -r line </dev/tty; do
+    line=$(trim "${line//$'\r'/}")
+    if [ -z "$line" ]; then
+      [ "$got" = 1 ] || continue
+      blank=$((blank + 1)); [ "$blank" -lt 2 ] || return 1
+      continue
+    fi
+    blank=0
+    if [ "$got" = 0 ]; then
+      [ "$line" != 0 ] || return 2
+      [[ $line == -----BEGIN\ * ]] || return 1
+    fi
+    got=1
+    PEM_BUF+="$line"$'\n'
+    [[ $line =~ $re_end ]] && return 0
+  done
+  return 3
+}
+drain_tty() { local _x; while IFS= read -r -t 0.3 _x </dev/tty; do :; done; return 0; }
+
+setup_cert() {
+  local force=${1:-0} why tc tk rc fresh=1
+  section "Bước 1: Origin Certificate (Cloudflare)"
+  if [ "$force" != 1 ] && why=$(cert_check "$CERT_FILE" "$KEY_FILE"); then
+    echo "  ${C_G}✔${C_0} VPS đã có Origin Certificate, bỏ qua bước này"
+    hint "Tên miền: $(cert_names "$CERT_FILE")"
+    hint "Hết hạn: $(cert_end "$CERT_FILE")"
+    return 0
+  fi
+  if [ "$force" != 1 ] && { [ -e "$CERT_FILE" ] || [ -e "$KEY_FILE" ]; }; then
+    echo "  ${C_Y}Chứng chỉ hiện có không dùng được: $why${C_0}"
+  fi
+  hint "Tạo tại Cloudflare (đúng zone của tên miền): SSL/TLS > Origin Server > Create Certificate."
+  hint "Dán nguyên khối, gồm cả dòng -----BEGIN ...----- và -----END ...-----. Dán thiếu thì nhấn Enter 2 lần để dán lại."
+  tc=$(mktemp); tk=$(mktemp); NEKO_TMP+=("$tc" "$tk"); chmod 600 "$tc" "$tk"
+  while :; do
+    echo
+    if [ "$force" = 1 ]; then echo "  ▸ Dán Origin Certificate mới rồi Enter (gõ 0 rồi Enter = huỷ, giữ chứng chỉ cũ):"
+    else echo "  ▸ Dán Origin Certificate rồi Enter (gõ 0 rồi Enter = bỏ qua, nếu chỉ dùng cấu hình 7, 8):"; fi
+    rc=0; read_pem || rc=$?
+    if [ "$rc" = 2 ] || [ "$rc" = 3 ]; then rm -f "$tc" "$tk"; echo "  ${C_Y}Bỏ qua bước Origin Certificate${C_0}"; return 1; fi
+    printf '%s' "$PEM_BUF" > "$tc"
+    if [ "$rc" != 0 ] || [[ $PEM_BUF != *"-----BEGIN CERTIFICATE-----"* ]] || ! openssl x509 -in "$tc" -noout >/dev/null 2>&1; then
+      echo "      ${C_R}✗ Đây không phải chứng chỉ hợp lệ (cần khối BEGIN CERTIFICATE ... END CERTIFICATE), dán lại${C_0}"; drain_tty; continue
+    fi
+    echo "  ${C_G}✔${C_0} Đã nhận chứng chỉ"
+    echo "  ▸ Dán Private Key rồi Enter (nội dung key không hiện trên màn hình; gõ 0 rồi Enter = quay lại):"
+    ECHO_OFF=1; stty -echo </dev/tty 2>/dev/null || true
+    rc=0; read_pem || rc=$?
+    stty echo </dev/tty 2>/dev/null || true; ECHO_OFF=0
+    if [ "$rc" = 2 ] || [ "$rc" = 3 ]; then echo "      ${C_Y}Quay lại bước dán chứng chỉ${C_0}"; drain_tty; continue; fi
+    printf '%s' "$PEM_BUF" > "$tk"
+    if [ "$rc" != 0 ] || [[ $PEM_BUF != *"PRIVATE KEY-----"* ]] || ! openssl pkey -in "$tk" -noout >/dev/null 2>&1; then
+      echo "      ${C_R}✗ Đây không phải Private Key hợp lệ, dán lại từ đầu${C_0}"; drain_tty; continue
+    fi
+    if ! why=$(cert_check "$tc" "$tk"); then echo "      ${C_R}✗ $why, dán lại từ đầu${C_0}"; drain_tty; continue; fi
+    echo "  ${C_G}✔${C_0} Đã nhận Private Key"
+    drain_tty
+    break
+  done
+  if [ -e "$CERT_FILE" ] || [ -e "$KEY_FILE" ]; then fresh=0; fi
+  mkdir -p "$(dirname "$CERT_FILE")" "$(dirname "$KEY_FILE")"
+  if [ -f "$CERT_FILE" ]; then cp -a "$CERT_FILE" "$CERT_FILE.bak-$STAMP"; fi
+  if [ -f "$KEY_FILE" ]; then cp -a "$KEY_FILE" "$KEY_FILE.bak-$STAMP"; fi
+  install -m 644 "$tc" "$CERT_FILE"; install -m 600 "$tk" "$KEY_FILE"
+  rm -f "$tc" "$tk"
+  state_cert_path
+  if [ "$fresh" = 1 ]; then state_once CERT_BY_NEKO 1; fi
+  CERT_PASTED=1
+  echo "  ${C_G}✔${C_0} Đã lưu Origin Certificate vào $CERT_FILE và $KEY_FILE"
+  hint "Tên miền: $(cert_names "$CERT_FILE")"
+  hint "Hết hạn: $(cert_end "$CERT_FILE")"
+  return 0
+}
+state_cert_path() {
+  local old; old=$(state_get CERT_FILE)
+  if [ -n "$old" ] && [ "$old" != "$CERT_FILE" ]; then sed -i '/^CERT_BY_NEKO=/d' "$STATE"; fi
+  state_set CERT_FILE "$CERT_FILE"; state_set KEY_FILE "$KEY_FILE"
+}
+pause_after_paste() {
+  [ "$CERT_PASTED" = 1 ] || return 0
+  local _x; read -r -p "  ▸ Nhấn Enter để tiếp tục: " _x </dev/tty || true
+  CERT_PASTED=2
+  return 0
+}
+
+do_cert() {
+  [ "$TTY_OK" = 1 ] || die "Cần terminal để dán chứng chỉ"
+  need_openssl
+  local use_ngx=0 pre_ok=0
+  if command -v nginx >/dev/null && [ -e /etc/nginx/sites-enabled/vpn ]; then
+    use_ngx=1; if nginx -t >/dev/null 2>&1; then pre_ok=1; fi
+  fi
+  setup_cert 1 || die "Chưa nhập chứng chỉ mới, giữ nguyên chứng chỉ cũ"
+  if [ "$use_ngx" = 1 ]; then
+    if nginx -t >/dev/null 2>&1; then
+      if systemctl is-active --quiet nginx; then
+        if systemctl reload nginx; then echo "  ${C_G}✔${C_0} Đã nạp lại nginx với chứng chỉ mới"
+        else warn "Không nạp lại được nginx. Xem: systemctl status nginx"; fi
+      elif systemctl restart nginx; then echo "  ${C_G}✔${C_0} Đã khởi động nginx với chứng chỉ mới"
+      else warn "nginx không khởi động được. Xem: systemctl status nginx"; fi
+    elif [ "$pre_ok" = 1 ]; then
+      if [ -f "$CERT_FILE.bak-$STAMP" ]; then cp -a "$CERT_FILE.bak-$STAMP" "$CERT_FILE"; fi
+      if [ -f "$KEY_FILE.bak-$STAMP" ]; then cp -a "$KEY_FILE.bak-$STAMP" "$KEY_FILE"; fi
+      die "nginx không chấp nhận chứng chỉ mới, đã khôi phục chứng chỉ cũ. Xem: nginx -t"
+    else
+      warn "Cấu hình nginx đang lỗi từ trước (không phải do chứng chỉ). Chứng chỉ mới đã được lưu. Xem: nginx -t"
+    fi
+  fi
+  if [ -f "$SAVED" ]; then load_config "$SAVED"; cert_coverage_check; fi
+  return 0
+}
+need_openssl() {
+  command -v openssl >/dev/null && return 0
+  echo "Đang cài openssl..."
+  { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssl; } >/dev/null 2>&1 \
+    || die "Không cài được openssl. Chạy: apt-get install -y openssl rồi chạy lại script"
+  return 0
+}
+load_state_defaults() {
+  local v
+  if [ -z "${NEKO_CERT_FILE:-}" ]; then v=$(state_get CERT_FILE); [ -z "$v" ] || CERT_FILE=$v; fi
+  if [ -z "${NEKO_KEY_FILE:-}" ]; then v=$(state_get KEY_FILE); [ -z "$v" ] || KEY_FILE=$v; fi
+  if [ -z "${NEKO_VLESS_ENC:-}" ]; then v=$(state_get VLESS_ENC); [ -z "$v" ] || VLESS_ENC=$v; fi
+  if [ -z "${NEKO_CONN_IDLE:-}" ]; then v=$(state_get CONN_IDLE); [ -z "$v" ] || CONN_IDLE=$v; fi
+  if [ -z "${NEKO_WS_ED:-}" ]; then v=$(state_get WS_ED); [ -z "$v" ] || WS_ED=$v; fi
+  if [ -z "${NEKO_BLOCK_QUIC:-}" ]; then v=$(state_get BLOCK_QUIC); [ -z "$v" ] || BLOCK_QUIC=$v; fi
+  return 0
+}
+state_add_port() {
   touch "$STATE"
   local cur; cur=$(state_get UFW_PORTS); [[ " $cur " == *" $1 "* ]] && return 0
   sed -i '/^UFW_PORTS=/d' "$STATE"; echo "UFW_PORTS=$(echo "$cur $1" | xargs)" >> "$STATE"
 }
 
-# =============================================================================
-# Các giai đoạn cài đặt (mỗi hàm chạy trong run_stage, log ghi vào $LOG)
-# =============================================================================
 load_secrets() {
   # shellcheck disable=SC1090
   . "$ENVF"
@@ -511,10 +702,8 @@ stage_check_system() {
   local free_mb; free_mb=$(df -Pm / | awk 'NR==2{print $4}')
   [ "${free_mb:-0}" -ge 500 ] || die "Ổ đĩa còn quá ít (${free_mb} MB), cần ít nhất 500 MB"
   if has_nginx; then
-    [ -f "$CERT_FILE" ] && [ -f "$KEY_FILE" ] \
-      || die "Thiếu Cloudflare Origin cert: $CERT_FILE / $KEY_FILE (đổi đường dẫn bằng NEKO_CERT_FILE, NEKO_KEY_FILE)"
+    local why; why=$(cert_check "$CERT_FILE" "$KEY_FILE") || die "Origin Certificate không dùng được: $why. Chạy: sudo bash $0 --cert"
   fi
-  # Cổng đang bị chương trình khác chiếm (chỉ nginx/xray là chấp nhận được khi chạy lại)
   local p owner ports=()
   has_nginx && ports+=(80 443)
   enabled ws  && ports+=("$WS_PORT"); enabled xa && ports+=("$XA_PORT"); enabled xq && ports+=("$XQ_PORT")
@@ -542,11 +731,11 @@ stage_install_xray() {
     echo "Chưa có Xray, đang cài bằng script chính thức của XTLS"
     curl -fsSL -o /tmp/xray-install.sh https://github.com/XTLS/Xray-install/raw/main/install-release.sh
     bash /tmp/xray-install.sh install
+    rm -f /tmp/xray-install.sh
     command -v xray >/dev/null || die "Cài Xray thất bại"
   fi
   xray version | sed -n 1p
   mkdir -p "$XDIR"
-  # UUID, khoá REALITY và khoá VLESS Encryption: tạo một lần, các lần chạy sau giữ nguyên
   if [ ! -f "$ENVF" ]; then
     local u
     u=$(python3 -c 'import json,sys
@@ -577,8 +766,7 @@ print("ENC_DEC=%s\nENC_ENC=%s" % m.groups())' >> "$ENVF" \
   return 0
 }
 
-# ----------------------------- nginx -----------------------------------------
-ngx_ge() { # ngx_ge 1.19.7 -> đúng nếu nginx đang cài có phiên bản >= 1.19.7
+ngx_ge() {
   local v a b c x y z
   v=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9][0-9.]*\).*#\1#p')
   [ -n "$v" ] || return 1
@@ -586,15 +774,13 @@ ngx_ge() { # ngx_ge 1.19.7 -> đúng nếu nginx đang cài có phiên bản >= 
   [ $((10#${a:-0} * 1000000 + 10#${b:-0} * 1000 + 10#${c:-0})) -ge $((10#$x * 1000000 + 10#$y * 1000 + 10#$z)) ]
 }
 
-# Giữ kết nối Cloudflare/CloudFront -> nginx lâu hơn thời gian Cloudflare giữ (900 giây) để tránh lỗi 520
-# và không ngắt sau một số yêu cầu (XHTTP packet-up gửi rất nhiều yêu cầu nhỏ).
 ka_lines() {
   echo "    keepalive_timeout 1000s;"
   echo "    keepalive_requests 100000;"
   if [ "$NGX_OLD_H2" = 1 ]; then echo "    http2_idle_timeout 1000s;"; echo "    http2_max_requests 100000;"; fi
 }
 
-xh_location() { # xh_location PATH ID: chuyển XHTTP sang Xray qua kết nối giữ sẵn
+xh_location() {
   cat << EOF
 
     location $1/ {
@@ -611,75 +797,28 @@ xh_location() { # xh_location PATH ID: chuyển XHTTP sang Xray qua kết nối 
 EOF
 }
 
-gen_nginx_site() {
-  local p h id
-  NGX_OLD_H2=0; ngx_ge 1.19.7 || NGX_OLD_H2=1
-
-  echo 'map $http_upgrade $connection_upgrade {'
-  echo '    default upgrade;'
-  echo '    ""      close;'
-  echo '}'
-  echo
-  echo 'include /etc/nginx/cloudflare.conf;'
-  for id in xq xa; do
-    enabled "$id" || continue
-    echo
-    echo "# Kết nối nginx -> Xray giữ sẵn cho XHTTP ($id)"
-    echo "upstream neko_$id {"
-    echo "    server 127.0.0.1:$(xh_port "$id");"
-    echo "    keepalive 64;"
-    if ngx_ge 1.15.3; then echo "    keepalive_requests 100000;"; echo "    keepalive_timeout 600s;"; fi
-    echo "}"
-  done
-  echo
-  echo '# Truy cập bằng IP hoặc tên lạ: hiện trang mạo danh'
-  echo 'server {'
-  echo '    listen 80 default_server backlog=4096;'
-  echo '    listen 443 ssl http2 default_server backlog=4096;'
-  if enabled ws && [ "$WS_PORT" != 443 ]; then echo "    listen $WS_PORT ssl http2 default_server;"; fi
-  if enabled xa; then echo "    listen $XA_PORT ssl http2 default_server;"; fi
-  if enabled xq && [ "$XQ_PORT" != 443 ]; then echo "    listen $XQ_PORT ssl http2 default_server;"; fi
+tls_lines() {
   cat << EOF
-    server_name _;
-    ssl_certificate     /etc/ssl/certs/default.crt;
-    ssl_certificate_key /etc/ssl/private/default.key;
-    root $DECOY;
-    location / { try_files \$uri /index.html; }
-}
-EOF
-
-  # XHTTP QUIC cùng cổng 443 và cùng host với WS thì gộp vào một server (tách theo path)
-  local names=() xq_merge=0
-  if enabled ws; then uniq_add names "$WS_HOST"; fi
-  if has_cf; then uniq_add names "$CF_ORIGIN"; for h in "${CF_HOSTS[@]}"; do uniq_add names "$h"; done; fi
-  if enabled xq && [ "$XQ_PORT" = 443 ] && [ "${#names[@]}" -gt 0 ] && [[ " ${names[*]} " == *" $XQ_HOST "* ]]; then xq_merge=1; fi
-
-  if has_cf || enabled ws; then
-    echo
-    echo '# VLESS WS: cổng 80/443 (đường CloudFront) và cổng WS TLS (Cloudflare Proxy)'
-    echo 'server {'
-    echo '    listen 80;'
-    echo '    listen 443 ssl http2;'
-    if enabled ws && [ "$WS_PORT" != 443 ]; then echo "    listen $WS_PORT ssl http2;"; fi
-    cat << EOF
-    server_name ${names[*]};
-
     ssl_certificate     $CERT_FILE;
     ssl_certificate_key $KEY_FILE;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_session_cache   shared:SSL:10m;
     ssl_session_timeout 1d;
+    ssl_buffer_size     4k;
+    http2_max_concurrent_streams 512;
     root $DECOY;
 EOF
-    ka_lines
-    for p in "${WS_PATHS[@]}"; do
-      cat << EOF
+  ka_lines
+}
 
-    location = $p {
+ws_location() {
+  cat << EOF
+
+    location = $1 {
         error_page 418 = @decoy;
         if (\$http_upgrade !~* "^websocket\$") { return 418; }
         access_log off;
-        proxy_pass http://127.0.0.1:$(ws_port "$p");
+        proxy_pass http://127.0.0.1:$(ws_port "$1");
         proxy_http_version 1.1;
         proxy_redirect off;
         proxy_set_header Upgrade \$http_upgrade;
@@ -695,48 +834,100 @@ EOF
         proxy_send_timeout 3600s;
     }
 EOF
-    done
-    if [ "$xq_merge" = 1 ]; then
-      echo
-      echo "    # XHTTP QUIC dùng chung cổng 443 và host với WS (tách theo path)"
-      xh_location "$XQ_PATH" xq | sed 1d
-    fi
-    cat << 'EOF'
+}
+
+srv_tail() {
+  cat << 'EOF'
 
     location @decoy { try_files /index.html =404; }
     location / { try_files $uri /index.html; }
 }
 EOF
+}
+
+gen_nginx_site() {
+  local p h id
+  NGX_OLD_H2=0; ngx_ge 1.19.7 || NGX_OLD_H2=1
+
+  echo 'map $http_upgrade $connection_upgrade {'
+  echo '    default upgrade;'
+  echo '    ""      close;'
+  echo '}'
+  echo
+  echo 'include /etc/nginx/cloudflare.conf;'
+  for id in cfq xq xa; do
+    enabled "$id" || continue
+    echo
+    echo "upstream neko_$id {"
+    echo "    server 127.0.0.1:$(xh_port "$id");"
+    echo "    keepalive 64;"
+    if ngx_ge 1.15.3; then echo "    keepalive_requests 100000;"; echo "    keepalive_timeout 600s;"; fi
+    echo "}"
+  done
+  echo
+  echo 'server {'
+  echo '    listen 80 default_server backlog=4096;'
+  echo '    listen 443 ssl http2 default_server backlog=4096;'
+  if enabled ws && [ "$WS_PORT" != 443 ]; then echo "    listen $WS_PORT ssl http2 default_server;"; fi
+  if enabled xa; then echo "    listen $XA_PORT ssl http2 default_server;"; fi
+  if enabled xq && [ "$XQ_PORT" != 443 ]; then echo "    listen $XQ_PORT ssl http2 default_server;"; fi
+  cat << EOF
+    server_name _;
+    ssl_certificate     /etc/ssl/certs/default.crt;
+    ssl_certificate_key /etc/ssl/private/default.key;
+    root $DECOY;
+    location / { try_files \$uri /index.html; }
+}
+EOF
+
+  if has_cf; then
+    local cf_names=() cf_paths=()
+    uniq_add cf_names "$CF_ORIGIN"
+    for h in "${CF_HOSTS[@]}"; do uniq_add cf_names "$h"; done
+    if enabled cf80; then uniq_add cf_paths "$CF80_PATH"; fi
+    if enabled cf443; then uniq_add cf_paths "$CF443_PATH"; fi
+    echo
+    echo 'server {'
+    echo '    listen 80;'
+    echo '    listen 443 ssl http2;'
+    echo "    server_name ${cf_names[*]};"
+    echo
+    tls_lines
+    for p in "${cf_paths[@]:-}"; do [ -z "$p" ] || ws_location "$p"; done
+    if enabled cfq; then xh_location "$CFQ_PATH" cfq; fi
+    srv_tail
   fi
 
-  # XHTTP: mỗi cấu hình một server riêng (trừ khi đã gộp ở trên)
+  local xq_merge=0
+  if enabled xq && enabled ws && [ "$XQ_PORT" = 443 ] && [ "$XQ_HOST" = "$WS_HOST" ]; then xq_merge=1; fi
+  if enabled ws; then
+    echo
+    echo 'server {'
+    echo '    listen 80;'
+    echo '    listen 443 ssl http2;'
+    if [ "$WS_PORT" != 443 ]; then echo "    listen $WS_PORT ssl http2;"; fi
+    echo "    server_name $WS_HOST;"
+    echo
+    tls_lines
+    ws_location "$WS_PATH"
+    if [ "$xq_merge" = 1 ]; then xh_location "$XQ_PATH" xq; fi
+    srv_tail
+  fi
+
   for id in xq xa; do
     enabled "$id" || continue
     if [ "$id" = xq ] && [ "$xq_merge" = 1 ]; then continue; fi
-    local host port path title
-    if [ "$id" = xa ]; then host=$XA_HOST; port=$XA_PORT; path=$XA_PATH; title="XHTTP HTTP/2"
-    else                    host=$XQ_HOST; port=$XQ_PORT; path=$XQ_PATH; title="XHTTP QUIC (Cloudflare nói HTTP/2 hoặc HTTP/1.1 với VPS)"; fi
-    cat << EOF
-
-# VLESS $title: $port
-server {
-    listen $port ssl http2;
-    server_name $host;
-
-    ssl_certificate     $CERT_FILE;
-    ssl_certificate_key $KEY_FILE;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_session_cache   shared:SSL:10m;
-    ssl_session_timeout 1d;
-    root $DECOY;
-EOF
-    ka_lines
+    local host port path
+    if [ "$id" = xa ]; then host=$XA_HOST; port=$XA_PORT; path=$XA_PATH
+    else                    host=$XQ_HOST; port=$XQ_PORT; path=$XQ_PATH; fi
+    echo
+    echo 'server {'
+    echo "    listen $port ssl http2;"
+    echo "    server_name $host;"
+    echo
+    tls_lines
     xh_location "$path" "$id"
-    cat << 'EOF'
-
-    location / { try_files $uri /index.html; }
-}
-EOF
+    srv_tail
   done
 }
 
@@ -747,13 +938,13 @@ stage_configure_nginx() {
   [ -f /root/nginx.conf.orig ] || cp -a /etc/nginx/nginx.conf /root/nginx.conf.orig
   [ -f /etc/ssl/certs/default.crt ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=default \
     -keyout /etc/ssl/private/default.key -out /etc/ssl/certs/default.crt 2>/dev/null
-  if [ ! -f /etc/nginx/cloudflare.conf ]; then
-    { for u in ips-v4 ips-v6; do curl -fsS "https://www.cloudflare.com/$u"; echo; done; } \
-      | awk 'NF{print "set_real_ip_from "$1";"}' > /tmp/cf.conf
-    echo "real_ip_header CF-Connecting-IP;" >> /tmp/cf.conf
-    mv /tmp/cf.conf /etc/nginx/cloudflare.conf
+  if ! grep -qs '^set_real_ip_from' /etc/nginx/cloudflare.conf; then
+    local cfips u re_net='^[0-9a-fA-F:.]+/[0-9]+$'
+    cfips=$(for u in ips-v4 ips-v6; do curl -fsS -m 10 "https://www.cloudflare.com/$u" 2>/dev/null || true; echo; done)
+    grep -qE "$re_net" <<< "$cfips" || { echo "Không tải được danh sách IP Cloudflare, dùng danh sách có sẵn"; cfips=$CF_IPS_BUILTIN; }
+    { grep -E "$re_net" <<< "$cfips" | awk '{print "set_real_ip_from "$1";"}' || true
+      echo "real_ip_header CF-Connecting-IP;"; } > /etc/nginx/cloudflare.conf
   fi
-  # Trang mạo danh (không ghi đè nếu bạn đã tự thay)
   if [ ! -f "$DECOY/index.html" ]; then
     cat > "$DECOY/index.html" << 'DECOYEOF'
 <!DOCTYPE html>
@@ -776,7 +967,6 @@ DECOYEOF
   rm -f /etc/nginx/sites-enabled/default
 }
 
-# ----------------------------- Xray ------------------------------------------
 check_reality_target() {
   local rt
   rt=$(timeout 10 openssl s_client -connect "$RE_TARGET" -servername "$RE_SNI" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
@@ -789,9 +979,8 @@ stage_configure_xray() {
   load_secrets
   if enabled re; then check_reality_target; fi
   local sniff='"sniffing": { "enabled": true, "destOverride": ["http","tls","quic"], "routeOnly": true }'
-  # Sau nginx: lấy IP thật của người dùng. Kết nối thẳng: bật TCP keepalive để giữ đường qua NAT nhà mạng
   local behind='"sockopt": { "trustedXForwardedFor": ["X-Real-IP"] }'
-  local direct='"sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 30 }'
+  local direct='"sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 30, "tcpFastOpen": true }'
   local users="\"clients\": [{ \"id\": \"$UUID\", \"level\": 0 }], \"decryption\": \"$DEC\""
   local INB=() p id
 
@@ -808,10 +997,14 @@ stage_configure_xray() {
       $sniff
     }")
   done
-  for id in xq xa; do
+  for id in cfq xq xa; do
     enabled "$id" || continue
     local xpath xmode
-    if [ "$id" = xq ]; then xpath=$XQ_PATH; xmode=packet-up; else xpath=$XA_PATH; xmode=auto; fi
+    case $id in
+      cfq) xpath=$CFQ_PATH; xmode=packet-up ;;
+      xq)  xpath=$XQ_PATH;  xmode=packet-up ;;
+      xa)  xpath=$XA_PATH;  xmode=auto ;;
+    esac
     INB+=("{
       \"tag\": \"vless-xhttp-$id\", \"listen\": \"127.0.0.1\", \"port\": $(xh_port "$id"), \"protocol\": \"vless\",
       \"settings\": { $users },
@@ -840,7 +1033,6 @@ stage_configure_xray() {
       $sniff
     }"); fi
   if enabled tcp; then
-    # Nhận cả path đã nhập và "/" để link bị app làm mất path vẫn kết nối được
     local tpaths="\"$TCP_PATH\""; [ "$TCP_PATH" = / ] || tpaths+=", \"/\""
     INB+=("{
       \"tag\": \"vless-tcp-http\", \"listen\": \"0.0.0.0\", \"port\": $TCP_PORT, \"protocol\": \"vless\",
@@ -872,15 +1064,23 @@ stage_configure_xray() {
       $sniff
     }")
   fi
-  local joined="" n=0
+  local joined="" n=0 quic_rule=""
   for p in "${INB[@]}"; do [ "$n" = 0 ] || joined+=","$'\n'; joined+="    $p"; n=$((n+1)); done
+  if [ "$BLOCK_QUIC" = 1 ]; then quic_rule=',
+      { "type": "field", "network": "udp", "port": "443", "outboundTag": "block" }'; fi
   cat > "$XDIR/config.new.json" << XRAYEOF
 {
   "log": { "loglevel": "warning", "access": "none" },
   "policy": {
     "levels": { "0": { "handshake": 8, "connIdle": $CONN_IDLE } }
   },
-  "dns": { "servers": ["1.1.1.1", "8.8.8.8", "localhost"], "queryStrategy": "UseIPv4" },
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8", "localhost"],
+    "queryStrategy": "UseIPv4",
+    "enableParallelQuery": true,
+    "serveStale": true,
+    "serveExpiredTTL": 600
+  },
   "inbounds": [
 $joined
   ],
@@ -892,7 +1092,7 @@ $joined
     "domainStrategy": "AsIs",
     "rules": [
       { "type": "field", "ip": ["geoip:private"], "outboundTag": "block" },
-      { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" }
+      { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" }$quic_rule
     ]
   }
 }
@@ -900,8 +1100,7 @@ XRAYEOF
   echo "Đã tạo $n inbound"
 }
 
-# --------------------- Mạng, tường lửa, công cụ ------------------------------
-listen_ports() { # các cổng TCP cần mở ra ngoài
+listen_ports() {
   local ports=()
   has_nginx && ports+=(80 443)
   enabled ws && ports+=("$WS_PORT"); enabled xa && ports+=("$XA_PORT"); enabled xq && ports+=("$XQ_PORT")
@@ -916,40 +1115,36 @@ stage_network_firewall() {
   echo "options nf_conntrack hashsize=65536" > /etc/modprobe.d/neko-conntrack.conf
   [ -w /sys/module/nf_conntrack/parameters/hashsize ] && echo 65536 > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
   cat > /etc/sysctl.d/99-neko.conf << 'SYSEOF'
-# Thuật toán điều khiển tốc độ + hàng đợi
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
-# Bộ đệm TCP lớn hơn: giữ tốc độ ổn định khi đường truyền có độ trễ hoặc mất gói (dùng cùng BBR)
 net.core.rmem_max = 33554432
 net.core.wmem_max = 33554432
 net.ipv4.tcp_rmem = 4096 131072 33554432
 net.ipv4.tcp_wmem = 4096 65536 33554432
-# Hàng đợi chấp nhận kết nối
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_fastopen = 3
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 16384
 net.ipv4.tcp_max_syn_backlog = 16384
-# Cổng tạm cho kết nối nginx -> xray và xray -> internet
 net.ipv4.ip_local_port_range = 10240 65535
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_max_tw_buckets = 262144
-# Dọn kết nối chết sớm
 net.ipv4.tcp_keepalive_time = 300
 net.ipv4.tcp_keepalive_intvl = 30
 net.ipv4.tcp_keepalive_probes = 5
-# Số file mở tối đa của hệ thống
 fs.file-max = 2097152
 fs.nr_open = 2097152
-# Bảng theo dõi kết nối (nếu tường lửa dùng conntrack)
 net.netfilter.nf_conntrack_max = 262144
 net.netfilter.nf_conntrack_tcp_timeout_established = 7200
 SYSEOF
   sysctl -e --system >/dev/null 2>&1 || true
   mkdir -p /etc/systemd/system/xray.service.d /etc/systemd/system/nginx.service.d
-  printf '[Service]\nLimitNOFILE=1048576\nLimitNPROC=65535\nTasksMax=infinity\n' > /etc/systemd/system/xray.service.d/neko-limits.conf
-  printf '[Service]\nLimitNOFILE=1048576\n' > /etc/systemd/system/nginx.service.d/neko-limits.conf
+  printf '[Service]\nLimitNOFILE=1048576\nLimitNPROC=65535\nTasksMax=infinity\nRestart=always\nRestartSec=3\n' > /etc/systemd/system/xray.service.d/neko-limits.conf
+  if has_nginx; then printf '[Service]\nLimitNOFILE=1048576\nRestart=always\nRestartSec=3\n' > /etc/systemd/system/nginx.service.d/neko-limits.conf
+  else rm -f /etc/systemd/system/nginx.service.d/neko-limits.conf; fi
   printf '* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n' > /etc/security/limits.d/99-neko.conf
   systemctl daemon-reload
 
@@ -964,7 +1159,6 @@ SYSEOF
   else
     echo "ufw không bật, bỏ qua (nhớ mở cổng ở firewall của nhà cung cấp VPS)"
   fi
-  # Dọn dấu vết bản v1/v2 (Shadowsocks, Hysteria2); không đụng tới chứng chỉ của bạn
   rm -f /etc/letsencrypt/renewal-hooks/deploy/neko-xray.sh /etc/letsencrypt/renewal-hooks/deploy/neko-nginx.sh \
         "$XDIR/certs/hy.crt" "$XDIR/certs/hy.key"
   sed -i '/^SS_KEY=/d; /^HY_AUTH=/d' "$ENVF"
@@ -972,11 +1166,11 @@ SYSEOF
 }
 
 write_tools() {
-  # --- neko-check.conf: danh sách các đoạn đường cần kiểm tra ---
-  local ws_tests="" cf_tests="" xh_tests="" dns="" cf_addrs="" ngx_ports="" xr_ports="" h
+  local ws_tests="" cf_tests="" xh_tests="" cfq_tests="" ws_pub="" dns="" cf_addrs="" ngx_ports="" xr_ports="" h
   enabled cf80  && { cf_tests+="$CF80_HOST|$CF80_PATH ";   cf_addrs+="$CF80_ADDR|$CF80_HOST ";   ws_tests+="$CF80_HOST|$CF80_PATH $CF_ORIGIN|$CF80_PATH "; dns+="$CF_ORIGIN "; }
   enabled cf443 && { cf_tests+="$CF443_HOST|$CF443_PATH "; cf_addrs+="$CF443_ADDR|$CF443_HOST "; ws_tests+="$CF443_HOST|$CF443_PATH $CF_ORIGIN|$CF443_PATH "; dns+="$CF_ORIGIN "; }
-  enabled ws    && { ws_tests+="$WS_HOST|$WS_PATH "; dns+="$WS_HOST "; ngx_ports+="$WS_PORT "; }
+  enabled cfq   && { cfq_tests+="$CFQ_HOST|$CFQ_PATH|$CF_ORIGIN "; cf_addrs+="$CFQ_ADDR|$CFQ_HOST "; dns+="$CF_ORIGIN "; }
+  enabled ws    && { ws_tests+="$WS_HOST|$WS_PATH "; ws_pub+="$WS_HOST|$WS_PORT|$WS_PATH "; dns+="$WS_HOST "; ngx_ports+="$WS_PORT "; }
   enabled xq    && { xh_tests+="xq|$XQ_HOST|$XQ_PORT|$XQ_PATH "; dns+="$XQ_HOST "; ngx_ports+="$XQ_PORT "; }
   enabled xa    && { xh_tests+="xa|$XA_HOST|$XA_PORT|$XA_PATH "; dns+="$XA_HOST "; ngx_ports+="$XA_PORT "; }
   enabled re    && { dns+="$RE_ADDR "; xr_ports+="$RE_PORT "; }
@@ -984,13 +1178,17 @@ write_tools() {
   has_nginx && ngx_ports="80 443 $ngx_ports"
   local d_origin=""; has_cf && d_origin=$CF_ORIGIN
   cat > /etc/neko-check.conf << CHECKCONF
-WS_TESTS="$ws_tests"
-CF_TESTS="$cf_tests"
+WS_TESTS="$(printf '%s\n' $ws_tests | awk 'NF && !s[$0]++' | tr '\n' ' ')"
+CF_TESTS="$(printf '%s\n' $cf_tests | awk 'NF && !s[$0]++' | tr '\n' ' ')"
 CF_ADDRS="$cf_addrs"
 DNS_HOSTS="$(printf '%s\n' $dns | awk '!s[$0]++' | tr '\n' ' ')"
 NGX_PORTS="$(printf '%s\n' $ngx_ports | awk 'NF && !s[$0]++' | tr '\n' ' ')"
 XRAY_PORTS="$xr_ports"
 XH_TESTS="$xh_tests"
+CFQ_TESTS="$cfq_tests"
+WS_PUB="$ws_pub"
+CERT_FILE="$CERT_FILE"
+CERT_HOSTS="$(cert_hosts)"
 DECOY_HOST="${d_origin:-${WS_HOST:-${XQ_HOST:-$XA_HOST}}}"
 CHECKCONF
 
@@ -1024,13 +1222,11 @@ DIAGEOF
 
   cat > /usr/local/bin/neko-check << 'CHECKEOF'
 #!/usr/bin/env bash
-# Kiểm tra từng đoạn đường của các link. Chạy lại bất cứ lúc nào: neko-check
 . /etc/neko-check.conf
 UP=(-H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Sec-WebSocket-Version: 13')
 ok(){ printf '  [OK]   %s\n' "$1"; }
 bad(){ printf '  [LỖI]  %s\n' "$1"; }
 chk(){ if [ "$3" = "$2" ]; then ok "$1 ($3)"; else bad "$1: cần $2, nhận được ${3:-không có}"; fi; }
-# curl trả 101 rồi treo đến hết giờ (exit 28) là bình thường, chỉ lấy mã HTTP
 code(){ curl -s -m "$1" -o /dev/null -w '%{http_code}' "${@:2}" 2>/dev/null || true; }
 echo "== Dịch vụ và cổng"
 for s in xray nginx; do
@@ -1038,6 +1234,16 @@ for s in xray nginx; do
   [ "$(systemctl is-active $s 2>/dev/null)" = active ] && ok "$s đang chạy" || bad "$s không chạy"
 done
 for p in $NGX_PORTS $XRAY_PORTS; do [ -n "$(ss -Hltn "sport = :$p" 2>/dev/null)" ] && ok "TCP $p đang nghe" || bad "TCP $p không nghe"; done
+if [ -n "$NGX_PORTS" ] && [ -f "$CERT_FILE" ]; then
+  echo "== Origin Certificate ($CERT_FILE)"
+  end=$(openssl x509 -in "$CERT_FILE" -noout -enddate 2>/dev/null | cut -d= -f2)
+  if openssl x509 -in "$CERT_FILE" -noout -checkend 2592000 >/dev/null 2>&1; then ok "còn hạn đến $end"
+  else bad "hết hạn hoặc còn dưới 30 ngày ($end): tạo chứng chỉ mới rồi chạy sudo neko-cert"; fi
+  for h in $CERT_HOSTS; do
+    if [[ $(openssl x509 -in "$CERT_FILE" -noout -checkhost "$h" 2>/dev/null) == *"does match"* ]]; then ok "chứng chỉ có tên miền $h"
+    else bad "chứng chỉ KHÔNG có tên miền $h: Cloudflare sẽ báo lỗi 526. Tạo chứng chỉ trong zone của $h rồi chạy sudo neko-cert"; fi
+  done
+fi
 if [ -n "$NGX_PORTS" ]; then
   echo "== nginx -> Xray (trực tiếp trên VPS)"
   chk "trang mạo danh" 200 "$(code 5 --noproxy '*' -H "Host: $DECOY_HOST" http://127.0.0.1/)"
@@ -1054,15 +1260,48 @@ if [ -n "$CF_TESTS" ]; then
     pop=$(curl -sI -m8 "http://$h/" 2>/dev/null | awk -F': ' 'tolower($1)=="x-amz-cf-pop"{print $2}' | tr -d '\r')
     echo "  máy chủ CloudFront phục vụ: ${pop:-không rõ}"
   done
+fi
+if [ -n "$CF_ADDRS" ]; then
   echo "== Address của link CloudFront"
-  for t in $CF_ADDRS; do
+  for t in $(printf '%s\n' $CF_ADDRS | awk '!s[$0]++'); do
     a=${t%%|*}; h=${t##*|}
     ip=$(getent ahostsv4 "$a" | awk 'NR==1{print $1}')
     if [ -z "$ip" ]; then bad "$a không phân giải được"
     else chk "$a ($ip) dẫn tới distribution $h" 200 "$(code 10 --resolve "$h:80:$ip" "http://$h/")"; fi
   done
 fi
-# XHTTP: Xray trả 400 cho yêu cầu thử (không có padding), nghĩa là yêu cầu đã đi tới được Xray
+if [ -n "$WS_PUB" ]; then
+  echo "== WebSocket qua Cloudflare"
+  for t in $WS_PUB; do
+    IFS='|' read -r wh wp wpath <<< "$t"
+    r=$(code 6 --http1.1 "${UP[@]}" "https://$wh:$wp$wpath")
+    case $r in
+      101) ok "https://$wh:$wp$wpath (101)" ;;
+      526) bad "https://$wh:$wp$wpath: 526 = chứng chỉ Origin không có tên miền $wh (sửa: sudo neko-cert)" ;;
+      525) bad "https://$wh:$wp$wpath: 525 = Cloudflare không bắt tay SSL được với VPS" ;;
+      52[0-4]) bad "https://$wh:$wp$wpath: $r = Cloudflare không kết nối được tới VPS (firewall, cổng, DNS)" ;;
+      000) bad "https://$wh:$wp$wpath: không kết nối được (DNS, mây cam, cổng?)" ;;
+      *) bad "https://$wh:$wp$wpath: cần 101, nhận được ${r:-không có}" ;;
+    esac
+  done
+fi
+for t in $CFQ_TESTS; do
+  IFS='|' read -r ch cpath corigin <<< "$t"
+  echo "== XHTTP QUIC CloudFront ($ch$cpath)"
+  chk "nginx -> Xray (HTTP/1.1 cổng 80, Host=$corigin)" 400 "$(code 6 --noproxy '*' -X POST -H "Host: $corigin" "http://127.0.0.1$cpath/neko-check")"
+  hdr=$(curl -s -m8 -o /dev/null -D - "https://$ch/" 2>/dev/null | tr -d '\r')
+  if [ -z "$hdr" ]; then bad "Không kết nối được https://$ch"
+  elif grep -qiE '^alt-svc:.*h3' <<< "$hdr"; then ok "CloudFront đã bật HTTP/3 (QUIC)"
+  else bad "CloudFront chưa bật HTTP/3: distribution > Settings > Supported HTTP versions: chọn HTTP/3"; fi
+  r=$(code 10 -X POST "https://$ch$cpath/neko-check")
+  case $r in
+    400) ok "Qua CloudFront: yêu cầu POST tới được Xray (400)" ;;
+    403) bad "CloudFront chặn POST (403): Behavior > Allowed HTTP methods = GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE" ;;
+    502|504) bad "CloudFront không tới được origin ($r): kiểm tra Origin, cổng 80, firewall" ;;
+    000) bad "Không gửi được yêu cầu tới https://$ch" ;;
+    *) bad "Qua CloudFront nhận mã $r (cần 400)" ;;
+  esac
+done
 for t in $XH_TESTS; do
   IFS='|' read -r id xh xp xpath <<< "$t"
   if [ "$id" = xq ]; then n="XHTTP QUIC $xp"; else n="XHTTP $xp"; fi
@@ -1083,6 +1322,9 @@ for t in $XH_TESTS; do
   pub=$(code 8 -k -X POST "https://$xh:$xp$xpath/neko-check")
   case $pub in
     400) ok "Qua tên miền công khai: yêu cầu tới được Xray (400)" ;;
+    526) bad "526 = chứng chỉ Origin không có tên miền $xh (sửa: sudo neko-cert)" ;;
+    525) bad "525 = Cloudflare không bắt tay SSL được với VPS" ;;
+    52[0-4]) bad "$pub = Cloudflare không kết nối được tới VPS (firewall, cổng, DNS)" ;;
     000) bad "Không gửi được yêu cầu qua tên miền công khai" ;;
     *)   bad "Qua tên miền công khai nhận mã $pub (cần 400): Cloudflare/nginx đang chặn hoặc đổi yêu cầu" ;;
   esac
@@ -1093,7 +1335,7 @@ for h in $DNS_HOSTS; do
   getent ahostsv4 "$h" >/dev/null && ok "$h có DNS" || bad "$h chưa có DNS"
 done
 echo "== Tối ưu hệ thống"
-for k in net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.tcp_slow_start_after_idle:0 net.ipv4.tcp_mtu_probing:1 net.core.somaxconn:65535; do
+for k in net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.tcp_slow_start_after_idle:0 net.ipv4.tcp_mtu_probing:1 net.ipv4.tcp_notsent_lowat:16384 net.ipv4.tcp_fastopen:3 net.core.somaxconn:65535; do
   chk "${k%%:*}" "${k##*:}" "$(sysctl -n "${k%%:*}" 2>/dev/null)"
 done
 CHECKEOF
@@ -1104,7 +1346,7 @@ install_commands() {
   local self; self=$(readlink -f "$0" 2>/dev/null || true)
   if [ -f "$self" ] && [[ $self != /dev/* && $self != /proc/* && $self != "$SHARE/neko-setup.sh" ]]; then install -m 755 "$self" "$SHARE/neko-setup.sh"; fi
   local c f
-  for c in "uuid:--new-uuid" "uninstall:--uninstall"; do
+  for c in "uuid:--new-uuid" "uninstall:--uninstall" "cert:--cert"; do
     f=/usr/local/bin/neko-${c%%:*}
     cat > "$f" << WRAPEOF
 #!/usr/bin/env bash
@@ -1144,14 +1386,18 @@ stage_verify() {
 
 stage_links() {
   load_secrets
-  local x tp=""; x=$(urlenc "{\"xPaddingBytes\":\"$XPAD\"}")
+  local x xp tp=""
+  x=$(urlenc "{\"xPaddingBytes\":\"$XPAD\"}")
+  xp=$(urlenc "{\"xPaddingBytes\":\"$XPAD\",\"scMinPostsIntervalMs\":\"$POST_MS\"}")
   [ "$TCP_PATH" = / ] || tp="&path=$(urlenc "$TCP_PATH")"
+  wsp() { if [ "$WS_ED" -gt 0 ]; then urlenc "$1?ed=$WS_ED"; else urlenc "$1"; fi; }
   {
-    if enabled cf80;  then echo "vless://$UUID@$CF80_ADDR:$CF80_PORT?encryption=$ENCP&security=none&type=ws&host=$CF80_HOST&path=$(urlenc "$CF80_PATH")#$(urlenc "$(cfg_name cf80)")"; fi
-    if enabled cf443; then echo "vless://$UUID@$CF443_ADDR:$CF443_PORT?encryption=$ENCP&security=tls&sni=$CF443_SNI&type=ws&host=$CF443_HOST&path=$(urlenc "$CF443_PATH")#$(urlenc "$(cfg_name cf443)")"; fi
-    if enabled ws;    then echo "vless://$UUID@$WS_ADDR:$WS_PORT?encryption=$ENCP&security=tls&sni=$WS_SNI&type=ws&host=$WS_HOST&path=$(urlenc "$WS_PATH")#$(urlenc "$(cfg_name ws)")"; fi
-    if enabled xq;    then echo "vless://$UUID@$XQ_ADDR:$XQ_PORT?encryption=$ENCP&security=tls&sni=$XQ_SNI&alpn=h3&type=xhttp&host=$XQ_HOST&path=$(urlenc "$XQ_PATH")&mode=packet-up&extra=$x#$(urlenc "$(cfg_name xq)")"; fi
-    if enabled xa;    then echo "vless://$UUID@$XA_ADDR:$XA_PORT?encryption=$ENCP&security=tls&sni=$XA_SNI&alpn=h2&type=xhttp&host=$XA_HOST&path=$(urlenc "$XA_PATH")&mode=packet-up&extra=$x#$(urlenc "$(cfg_name xa)")"; fi
+    if enabled cf80;  then echo "vless://$UUID@$CF80_ADDR:$CF80_PORT?encryption=$ENCP&security=none&type=ws&host=$CF80_HOST&path=$(wsp "$CF80_PATH")#$(urlenc "$(cfg_name cf80)")"; fi
+    if enabled cf443; then echo "vless://$UUID@$CF443_ADDR:$CF443_PORT?encryption=$ENCP&security=tls&sni=$CF443_SNI&type=ws&host=$CF443_HOST&path=$(wsp "$CF443_PATH")#$(urlenc "$(cfg_name cf443)")"; fi
+    if enabled cfq;   then echo "vless://$UUID@$CFQ_ADDR:$CFQ_PORT?encryption=$ENCP&security=tls&sni=$CFQ_SNI&alpn=h3&type=xhttp&host=$CFQ_HOST&path=$(urlenc "$CFQ_PATH")&mode=packet-up&extra=$xp#$(urlenc "$(cfg_name cfq)")"; fi
+    if enabled ws;    then echo "vless://$UUID@$WS_ADDR:$WS_PORT?encryption=$ENCP&security=tls&sni=$WS_SNI&type=ws&host=$WS_HOST&path=$(wsp "$WS_PATH")#$(urlenc "$(cfg_name ws)")"; fi
+    if enabled xq;    then echo "vless://$UUID@$XQ_ADDR:$XQ_PORT?encryption=$ENCP&security=tls&sni=$XQ_SNI&alpn=h3&type=xhttp&host=$XQ_HOST&path=$(urlenc "$XQ_PATH")&mode=packet-up&extra=$xp#$(urlenc "$(cfg_name xq)")"; fi
+    if enabled xa;    then echo "vless://$UUID@$XA_ADDR:$XA_PORT?encryption=$ENCP&security=tls&sni=$XA_SNI&alpn=h2&type=xhttp&host=$XA_HOST&path=$(urlenc "$XA_PATH")&mode=packet-up&extra=$xp#$(urlenc "$(cfg_name xa)")"; fi
     if enabled re;    then echo "vless://$UUID@$RE_ADDR:$RE_PORT?encryption=$ENCP&security=reality&sni=$RE_SNI&fp=chrome&pbk=$RE_PUBLIC&sid=$RE_SID&type=xhttp&host=$RE_HOST&path=$(urlenc "$RE_PATH")&mode=auto&extra=$x#$(urlenc "$(cfg_name re)")"; fi
     if enabled tcp;   then echo "vless://$UUID@$TCP_ADDR:$TCP_PORT?encryption=$ENCP&security=none&type=tcp&headerType=http&host=$TCP_HOST$tp#$(urlenc "$(cfg_name tcp)")"; fi
   } > "$LINKS"
@@ -1159,24 +1405,20 @@ stage_links() {
   echo "Đã tạo $(wc -l < "$LINKS") link"
 }
 
-# =============================================================================
-# Khung chạy giai đoạn: hiệu ứng chờ + thanh tiến độ thật (theo số giai đoạn đã xong)
-# =============================================================================
 STAGE_TOTAL=11; STAGE_NO=0
-bar() { # bar đã_xong tổng  ->  [####------] 3/11 27%
+bar() {
   local d=$1 t=$2 w=10 f; f=$((d * w / t))
   printf '[%s%s] %d/%d %d%%' "$(printf '%*s' "$f" '' | tr ' ' '#')" "$(printf '%*s' "$((w - f))" '' | tr ' ' '-')" "$d" "$t" "$((d * 100 / t))"
 }
 term_cols() { local c; c=$(tput cols 2>/dev/null || true); [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 20 ] && echo "$c" || echo 72; }
-# status_line TIỀN_TỐ TIÊU_ĐỀ THANH: chỉ nối thanh tiến độ nếu vừa một dòng (tránh xuống dòng trên màn hình hẹp)
 status_line() {
-  local pre=$1 title=$2 b=$3 cols vl; cols=$(term_cols)
+  local pre=$1 title=$2 b=$3 cols; cols=$(term_cols)
   vl() { local x; x=$(printf '%s' "$1" | sed $'s/\x1b\\[[0-9;]*m//g'); echo "${#x}"; }
   if [ $(( $(vl "$pre") + ${#title} + $(vl "$b") + 4 )) -lt "$cols" ]; then printf '%s %s  %s' "$pre" "$title" "$b"
   else printf '%s %s' "$pre" "$title"; fi
 }
 
-run_stage() { # run_stage "Mô tả" hàm
+run_stage() {
   local title=$1 pid rc=0 i=0 fr='|/-\'; shift
   STAGE_NO=$((STAGE_NO + 1))
   printf '\n=== [%d/%d] %s\n' "$STAGE_NO" "$STAGE_TOTAL" "$title" >> "$LOG"
@@ -1191,7 +1433,9 @@ run_stage() { # run_stage "Mô tả" hàm
     printf '\r\033[K'
   else
     echo "  ... $title"
-    ( "$@" ) >> "$LOG" 2>&1 && rc=0 || rc=$?
+    ( "$@" ) >> "$LOG" 2>&1 &
+    pid=$!
+    wait "$pid" && rc=0 || rc=$?
   fi
   if [ "$rc" = 0 ]; then
     status_line "  ${C_G}✔${C_0}" "$title" "${C_D}$(bar "$STAGE_NO" "$STAGE_TOTAL")${C_0}"; echo
@@ -1206,7 +1450,7 @@ run_stage() { # run_stage "Mô tả" hàm
 
 run_installation() {
   : > "$LOG" 2>/dev/null || LOG=/tmp/neko-setup.log
-  [ -f "$STATE" ] && sed -i '/^VERSION=/d' "$STATE"   # chỉ ghi lại khi cài xong (neko-uuid dựa vào đây)
+  [ -f "$STATE" ] && sed -i '/^VERSION=/d' "$STATE"
   section "Bắt đầu cài đặt (nhật ký chi tiết: $LOG)"
   echo
   run_stage "Kiểm tra yêu cầu hệ thống"               stage_check_system
@@ -1220,7 +1464,9 @@ run_installation() {
   run_stage "Khởi động lại các dịch vụ"               stage_restart
   run_stage "Kiểm tra trạng thái dịch vụ và cổng"     stage_verify
   run_stage "Tạo link VLESS và hoàn tất"              stage_links
-  state_set VERSION "$VERSION"; state_set VLESS_ENC "$VLESS_ENC"   # neko-uuid dựa vào đây để tạo lại link đúng
+  state_set VERSION "$VERSION"; state_set VLESS_ENC "$VLESS_ENC"
+  state_set CONN_IDLE "$CONN_IDLE"; state_set WS_ED "$WS_ED"; state_set BLOCK_QUIC "$BLOCK_QUIC"
+  if has_nginx; then state_cert_path; fi
   echo; echo "  ${C_G}${C_B}✔ Cài đặt hoàn tất thành công!${C_0}"
 }
 stage_network_tools() { stage_network_firewall; write_tools; install_commands; }
@@ -1235,11 +1481,13 @@ print_result() {
   if has_cf; then cat << CFGUIDE
 CloudFront     : Origin = $CF_ORIGIN, Origin path để TRỐNG, IP type = IPv4-only
                  $CF_ORIGIN mây xám -> Protocol "HTTP only", cổng 80 (ping thấp nhất)
-                 $CF_ORIGIN mây cam -> Protocol "HTTPS only", cổng 443
-                 Behavior: Viewer = HTTP and HTTPS | Methods = tất cả (GET...DELETE)
+                 $CF_ORIGIN mây cam -> Protocol "HTTPS only", cổng 443 (Origin Certificate phải có tên miền $CF_ORIGIN)
+                 Origin settings: Keep-alive timeout = 60, Response timeout = 60
+                 Behavior: Viewer = HTTP and HTTPS | Methods = GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE
                            Cache = CachingDisabled | Origin request = AllViewerExceptHostHeader
                  Price class: chọn gói có Châu Á (hoặc "all edge locations") để ping thấp
 CFGUIDE
+    if enabled cfq; then echo "                 XHTTP QUIC: Settings > Supported HTTP versions: chọn HTTP/2 và HTTP/3"; fi
   fi
   local proxied=() direct=()
   if enabled ws; then uniq_add proxied "$WS_HOST"; fi
@@ -1253,13 +1501,10 @@ CFGUIDE
   if [ "$VLESS_ENC" = 1 ]; then echo "App            : mọi link dùng VLESS Encryption, app cần chạy Xray-core 25.9.5 trở lên"; fi
   echo "Firewall của nhà cung cấp VPS: mở TCP 22 và $(listen_ports)"
   echo
-  echo "Xong. Xem tải: neko-diag   |   Kiểm tra: neko-check   |   Đổi UUID: neko-uuid   |   Gỡ cài đặt: neko-uninstall"
+  echo "Xong. Kiểm tra: neko-check | Xem tải: neko-diag | Đổi chứng chỉ: neko-cert | Đổi UUID: neko-uuid | Gỡ: neko-uninstall"
   echo "Cấu hình đã nhập được lưu ở $SAVED (chạy lại: bash $0 -c $SAVED)"
 }
 
-# =============================================================================
-# Đổi UUID cho tất cả link
-# =============================================================================
 do_new_uuid() {
   [ "$(id -u)" = 0 ] || die "Hãy chạy bằng root (sudo bash $0 --new-uuid)"
   [ -f "$ENVF" ] && [ -f "$CONF" ] || die "Chưa có node do neko-setup cài (thiếu $ENVF hoặc $CONF)"
@@ -1283,7 +1528,6 @@ do_new_uuid() {
     cp -a "$CONF.bak-uuid-$STAMP" "$CONF"; cp -a "$ENVF.bak-uuid-$STAMP" "$ENVF"; systemctl restart xray || true
     die "Xray không chạy với UUID mới, đã khôi phục UUID cũ. Xem: journalctl -u xray -e --no-pager"
   fi
-  # Tạo lại link từ cấu hình đã lưu nếu node được cài bằng đúng phiên bản này; nếu không thì thay UUID trong file link
   if [ -f "$SAVED" ] && [ "$(state_get VERSION)" = "$VERSION" ]; then
     local enc; enc=$(state_get VLESS_ENC); VLESS_ENC=${enc:-$VLESS_ENC}
     load_config "$SAVED"
@@ -1300,14 +1544,12 @@ do_new_uuid() {
   if [ -f "$LINKS" ]; then cat "$LINKS"; else echo "  Không tìm thấy $LINKS"; fi
 }
 
-# =============================================================================
-# Gỡ toàn bộ những gì neko-setup đã cài
-# =============================================================================
 do_uninstall() {
   set +e
   [ "$(id -u)" = 0 ] || die "Hãy chạy bằng root (sudo bash $0 --uninstall)"
-  local xray_rm=0 nginx_rm=0 have_state=0 ans
+  local xray_rm=0 nginx_rm=0 have_state=0 cert_rm=0 ans
   [ -f "$STATE" ] && have_state=1
+  [ "$(state_get CERT_BY_NEKO)" = 1 ] && cert_rm=1
   [ "$(state_get XRAY_BY_NEKO)" = 1 ] && xray_rm=1
   [ "$(state_get NGINX_BY_NEKO)" = 1 ] && nginx_rm=1
 
@@ -1318,8 +1560,9 @@ do_uninstall() {
     - Cấu hình nginx do script tạo (site vpn, neko.conf, danh sách IP Cloudflare), trang mạo danh $DECOY
     - Tối ưu hệ thống (sysctl, giới hạn file, drop-in systemd)
     - Quy tắc ufw do script mở: $(state_get UFW_PORTS)
-    - UUID/khoá ($ENVF), cấu hình đã lưu ($SAVED), link ($LINKS), nhật ký, lệnh neko-check/neko-diag/neko-uuid/neko-uninstall
+    - UUID/khoá ($ENVF), cấu hình đã lưu ($SAVED), link ($LINKS), nhật ký, lệnh neko-check/neko-diag/neko-cert/neko-uuid/neko-uninstall
 LIST
+  [ "$cert_rm" = 1 ] && echo "    - Origin Certificate do script lưu ($CERT_FILE, $KEY_FILE)"
   if [ "$have_state" = 1 ]; then
     [ "$xray_rm" = 1 ]  && echo "    - Gỡ luôn Xray (do script đã cài)"  || echo "  Giữ nguyên chương trình Xray (không phải do script cài)"
     [ "$nginx_rm" = 1 ] && echo "    - Gỡ luôn gói nginx (do script đã cài)" || echo "  Giữ nguyên gói nginx (không phải do script cài)"
@@ -1336,7 +1579,6 @@ LIST
   fi
 
   echo; echo "Đang gỡ..."
-  # nginx
   rm -f /etc/nginx/sites-enabled/vpn /etc/nginx/sites-available/vpn /etc/nginx/conf.d/neko.conf /etc/nginx/cloudflare.conf
   [ -f /root/nginx.conf.orig ] && cp -a /root/nginx.conf.orig /etc/nginx/nginx.conf
   rm -rf "$DECOY"; rm -f /etc/ssl/certs/default.crt /etc/ssl/private/default.key
@@ -1348,7 +1590,6 @@ LIST
     [ -f /etc/nginx/sites-available/default ] && ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
     nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
   fi
-  # Xray
   systemctl stop xray 2>/dev/null
   if [ "$xray_rm" = 1 ]; then
     if curl -fsSL -o /tmp/xray-install.sh https://github.com/XTLS/Xray-install/raw/main/install-release.sh; then
@@ -1358,29 +1599,27 @@ LIST
     systemctl disable xray 2>/dev/null
   fi
   rm -f "$CONF" "$XDIR/config.new.json" "$CONF".bak-* "$ENVF".bak-*
-  # Tối ưu hệ thống
   rm -f /etc/sysctl.d/99-neko.conf /etc/modules-load.d/neko.conf /etc/modprobe.d/neko-conntrack.conf /etc/security/limits.d/99-neko.conf \
         /etc/systemd/system/xray.service.d/neko-limits.conf /etc/systemd/system/nginx.service.d/neko-limits.conf
   rmdir /etc/systemd/system/xray.service.d /etc/systemd/system/nginx.service.d 2>/dev/null
   systemctl daemon-reload 2>/dev/null; sysctl --system >/dev/null 2>&1
-  # ufw
   local p
   if command -v ufw >/dev/null; then for p in $(state_get UFW_PORTS); do ufw delete allow "$p/tcp" >/dev/null 2>&1; done; fi
-  # Tập tin của script
   rm -f "$ENVF" "$SAVED" "$LINKS" "$STATE" /root/nginx-vpn.bak-* /root/nginx.conf.orig "$LOG" /tmp/neko-setup.log /etc/neko-check.conf \
-        /usr/local/bin/neko-check /usr/local/bin/neko-diag /usr/local/bin/neko-uuid /usr/local/bin/neko-uninstall
+        /usr/local/bin/neko-check /usr/local/bin/neko-diag /usr/local/bin/neko-uuid /usr/local/bin/neko-uninstall /usr/local/bin/neko-cert
   rm -rf "$SHARE"
+  if [ "$cert_rm" = 1 ]; then
+    rm -f "$CERT_FILE" "$KEY_FILE" "$CERT_FILE".bak-* "$KEY_FILE".bak-*
+    rmdir "$(dirname "$CERT_FILE")" "$(dirname "$KEY_FILE")" 2>/dev/null
+  fi
   echo; echo "${C_G}${C_B}✔ Đã gỡ toàn bộ những gì neko-setup đã cài.${C_0}"
   cat << NOTE
   Lưu ý:
-    - Bản ghi DNS, Cloudflare, CloudFront và chứng chỉ Origin của bạn không bị đụng tới.
+    - Bản ghi DNS và cài đặt Cloudflare, CloudFront của bạn không bị đụng tới.
     - Một số giá trị kernel (BBR, fq...) giữ đến lần khởi động lại VPS tiếp theo.
 NOTE
 }
 
-# =============================================================================
-# Chương trình chính
-# =============================================================================
 parse_args() {
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1388,6 +1627,7 @@ parse_args() {
       -y|--yes)    ASSUME_YES=1 ;;
       --uninstall|-u) MODE=uninstall ;;
       --new-uuid)  MODE=newuuid; if [ $# -ge 2 ] && [[ $2 != -* ]]; then ARG_UUID=$2; shift; fi ;;
+      --cert)      MODE=cert ;;
       -h|--help)   usage ;;
       *) die "Tham số không hợp lệ: $1 (xem -h)" ;;
     esac
@@ -1399,15 +1639,19 @@ main() {
   parse_args "$@"
   [ "$(id -u)" = 0 ] || die "Hãy chạy bằng root (sudo bash $0)"
   (: </dev/tty) 2>/dev/null && TTY_OK=1
+  load_state_defaults
   case $MODE in
     uninstall) do_uninstall; exit 0 ;;
     newuuid)   do_new_uuid;  exit 0 ;;
+    cert)      do_cert;      exit 0 ;;
   esac
   WARN_FILE=$(mktemp)
   [[ $VLESS_ENC =~ ^[01]$ ]] || die "NEKO_VLESS_ENC chỉ nhận 0 hoặc 1"
   [[ $CONN_IDLE =~ ^[0-9]+$ ]] && [ "$CONN_IDLE" -ge 60 ] || die "NEKO_CONN_IDLE phải là số giây, ít nhất 60"
+  [[ $WS_ED =~ ^[0-9]+$ ]] && [ "$WS_ED" -le 8192 ] || die "NEKO_WS_ED phải là số từ 0 đến 8192"
+  [[ $BLOCK_QUIC =~ ^[01]$ ]] || die "NEKO_BLOCK_QUIC chỉ nhận 0 hoặc 1"
+  need_openssl
 
-  # Gợi ý từ file chỉ định, hoặc từ lần chạy trước
   if [ -n "$CONFIG_FILE" ]; then load_config "$CONFIG_FILE"
   elif [ -f "$SAVED" ]; then load_config "$SAVED"; fi
 
@@ -1417,19 +1661,34 @@ main() {
     for id in "${CFG_IDS[@]}"; do enabled "$id" && any=1; done
     [ "$any" = 1 ] || for id in "${CFG_IDS[@]}"; do printf -v "EN_${id^^}" 1; done
     validate_all || die "Cấu hình không hợp lệ, xem lỗi ở trên"
+    cert_coverage_check
   else
     [ "$TTY_OK" = 1 ] || die "Không có terminal để nhập. Dùng: bash $0 -c file.conf -y"
     PUBLIC_IP=$(detect_ip)
     echo "${C_B}neko-setup v$VERSION${C_0} — cài node VLESS đa giao thức"
     echo "${C_D}Enter để chấp nhận giá trị mặc định/giá trị đang có trong [ ].${C_0}"
+    setup_cert 0 || true
+    pause_after_paste
     while :; do
       collect_inputs
+      if has_nginx && ! cert_ok; then
+        echo; echo "  ${C_Y}Các cấu hình 1-6 cần Origin Certificate, hãy dán chứng chỉ (hoặc chỉ chọn cấu hình 7, 8).${C_0}"
+        setup_cert 0 || true
+        pause_after_paste
+      fi
       if ! validate_all; then
         echo; echo "Vui lòng nhập lại. Lỗi trùng cổng/trùng tên miền hoặc cổng sai cần chọn chế độ 2 (Tuỳ chỉnh) để sửa."; continue
       fi
       show_summary
       local yn; read -r -p $'\nÁp dụng cấu hình này? [y = bắt đầu cài / n = nhập lại / q = thoát]: ' yn </dev/tty
-      case ${yn,,} in y|yes) break ;; q|quit) echo "Đã huỷ, chưa thay đổi gì."; exit 0 ;; *) continue ;; esac
+      case ${yn,,} in
+        y|yes) break ;;
+        q|quit)
+          if [ "$CERT_PASTED" != 0 ]; then echo "Đã huỷ. Origin Certificate vừa dán vẫn được lưu ở $CERT_FILE, ngoài ra chưa thay đổi gì."
+          else echo "Đã huỷ, chưa thay đổi gì."; fi
+          exit 0 ;;
+        *) continue ;;
+      esac
     done
   fi
   save_config
