@@ -2,13 +2,14 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="7.4"
+VERSION="8.0"
 
-XDIR=/usr/local/etc/xray
+XDIR=${NEKO_XDIR:-/usr/local/etc/xray}
 CONF=$XDIR/config.json
-ENVF=/root/neko-secrets.env
-SAVED=/root/neko-setup.conf
-LINKS=/root/neko-links.txt
+ENVF=${NEKO_ENVF:-/root/neko-secrets.env}
+SAVED=${NEKO_SAVED:-/root/neko-setup.conf}
+LINKS=${NEKO_LINKS:-/root/neko-links.txt}
+LINKS_TSV=${LINKS%.txt}.tsv
 DECOY=/var/www/decoy
 LOG=${NEKO_LOG:-/var/log/neko-setup.log}
 CERT_FILE=${NEKO_CERT_FILE:-/etc/ssl/cloudflare/origin.pem}
@@ -47,6 +48,26 @@ CF_IPS_BUILTIN="173.245.48.0/20
 2c0f:f248::/32"
 BLOCK_QUIC=${NEKO_BLOCK_QUIC:-1}
 CF_HTTPS_PORTS=" 443 2053 2083 2087 2096 8443 "
+
+# ---- Neko Panel, agent, tự chữa, tối ưu mạng (v8) ----
+PANEL_DEFAULT="https://panel.nekovpn.org"
+SELF_URL=${NEKO_SELF_URL:-https://raw.githubusercontent.com/KevinSamaVn/neko-node/main/neko-setup.sh}
+AGENT_VERSION="2.5"
+AGENT_SHA256="f0f02e1624af062e11b0d5a5b80dafb4870ee291fec708cb29e55004cf79b919"
+AGENT_ENV=${NEKO_AGENT_ENV:-/etc/neko-agent.env}
+AGENT_DIR=${NEKO_AGENT_DIR:-/opt/neko-agent}
+AGENT_PY=$AGENT_DIR/agent.py
+AGENT_STATE=${NEKO_AGENT_STATE:-/var/lib/neko-agent}
+UNIT_DIR=${NEKO_UNIT_DIR:-/etc/systemd/system}
+XLOG_DIR=${NEKO_XLOG_DIR:-/var/log/xray}
+XRAY_SERVICE=${XRAY_SERVICE:-xray}
+API_PORT_DEF=10085
+TRUSTED_HDRS='["X-Real-IP", "CF-Connecting-IP", "X-Forwarded-For"]'
+HEAL_CONF=${NEKO_HEAL_CONF:-/etc/neko-heal.conf}
+HEAL_LOG=${NEKO_HEAL_LOG:-/var/log/neko-heal.log}
+HEAL_STATE=$AGENT_STATE/heal.json
+NET_CONF=${NEKO_NET_CONF:-/etc/neko-net.conf}
+SYSCTL_FILE=${NEKO_SYSCTL_FILE:-/etc/sysctl.d/99-neko.conf}
 
 KEYSPEC=(
   EN_CF80:flag EN_CF443:flag EN_WS:flag EN_XQ:flag EN_XA:flag EN_RE:flag EN_TCP:flag
@@ -89,9 +110,9 @@ has_cf()    { enabled cf80 || enabled cf443; }
 has_nginx() { has_cf || enabled ws || enabled xq || enabled xa; }
 kind_of()   { local s; for s in "${KEYSPEC[@]}"; do [ "${s%%:*}" = "$1" ] && { echo "${s##*:}"; return; }; done; return 0; }
 
-ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""
-STATE=/etc/neko-setup.state
-SHARE=/usr/local/share/neko
+ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""; HEAL_MODE=""
+STATE=${NEKO_STATE:-/etc/neko-setup.state}
+SHARE=${NEKO_SHARE:-/usr/local/share/neko}
 IS_TTY=0; [ -t 1 ] && IS_TTY=1
 WARN_FILE=""
 NEKO_TMP=(); ECHO_OFF=0; CERT_PASTED=0; DIAG_BAK=""
@@ -133,9 +154,14 @@ Cách dùng:
   sudo bash neko-setup.sh --new-uuid [UUID]   đổi UUID của tất cả link, in link mới ngay
   sudo bash neko-setup.sh --uninstall [-y]    gỡ toàn bộ những gì script đã cài
   sudo bash neko-setup.sh --menu              mở menu lệnh (cài luôn lệnh nekomenu)
+  sudo bash neko-setup.sh --join              đưa VPS lên Neko Panel bằng mật khẩu tạo trên panel
+                                              (VPS trắng: cài 7 cấu hình trước rồi tự đưa lên panel)
+  sudo bash neko-setup.sh --heal              chữa ngay: vá lại API/thống kê Xray nếu bị ghi đè
+  sudo bash neko-setup.sh --net               tối ưu mạng theo vị trí VPS (ưu tiên khách ở Việt Nam)
   bash neko-setup.sh -h                       xem trợ giúp
 
-Sau khi cài có sẵn lệnh: nekomenu, neko-check, neko-diag, neko-cert, neko-uuid, neko-uninstall
+Biến môi trường cho --join: PANEL_URL, NEKO_NODE (tên hoặc auto), NEKO_PASSWORD, NEKO_TOKEN (cách cũ)
+Sau khi cài có sẵn lệnh: nekomenu, neko-check, neko-diag, neko-cert, neko-uuid, neko-join, neko-heal, neko-net, neko-uninstall
 USAGE
   exit 0
 }
@@ -743,9 +769,11 @@ stage_install_xray() {
   mkdir -p "$XDIR"
   if [ ! -f "$ENVF" ]; then
     local u
-    u=$(python3 -c 'import json,sys
+    u=$(python3 -c 'import json,re,sys
 for i in json.load(open(sys.argv[1]))["inbounds"]:
-    if i.get("protocol")=="vless": print(i["settings"]["clients"][0]["id"]); break' "$CONF" 2>/dev/null || true)
+    if i.get("protocol")!="vless": continue
+    for c in i.get("settings",{}).get("clients",[]):
+        if c.get("id") and not re.match(r"^[0-9a-f]{8}@neko$", str(c.get("email",""))): print(c["id"]); sys.exit()' "$CONF" 2>/dev/null || true)
     [ -n "$u" ] || u=$(xray uuid)
     (umask 077; printf 'UUID=%s\n' "$u" > "$ENVF")
   fi
@@ -898,6 +926,10 @@ EOF
     echo "    server_name ${cf_names[*]};"
     echo
     tls_lines
+    echo "    # CloudFront ghi IP thật của khách vào X-Forwarded-For: Xray và Neko Panel thấy đúng IP khách"
+    echo "    real_ip_header X-Forwarded-For;"
+    echo "    real_ip_recursive on;"
+    echo "    include /etc/nginx/neko-cloudfront.conf;"
     for p in "${cf_paths[@]:-}"; do [ -z "$p" ] || ws_location "$p"; done
     srv_tail
   fi
@@ -966,6 +998,7 @@ stage_configure_nginx() {
     { grep -E "$re_net" <<< "$cfips" | awk '{print "set_real_ip_from "$1";"}' || true
       echo "real_ip_header CF-Connecting-IP;"; } > /etc/nginx/cloudflare.conf
   fi
+  if has_cf; then cloudfront_ips; fi
   if [ ! -f "$DECOY/index.html" ]; then
     cat > "$DECOY/index.html" << 'DECOYEOF'
 <!DOCTYPE html>
@@ -989,6 +1022,27 @@ DECOYEOF
   rm -f /etc/nginx/sites-enabled/default
 }
 
+# danh sách IP mà CloudFront (và Cloudflare, nếu origin bật mây cam) dùng để gọi về VPS
+cloudfront_ips() {
+  local f=/etc/nginx/neko-cloudfront.conf j
+  if [ -s "$f" ] && [ -z "$(find "$f" -mtime +30 2>/dev/null)" ]; then return 0; fi
+  j=$(curl -fsS -m 20 https://ip-ranges.amazonaws.com/ip-ranges.json 2>/dev/null || true)
+  { echo "# IP CloudFront (ip-ranges.json) + Cloudflare, tạo bởi neko-setup $STAMP"
+    printf '%s' "$j" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit()
+s={"CLOUDFRONT","CLOUDFRONT_ORIGIN_FACING"}
+out={p["ip_prefix"] for p in d.get("prefixes",[]) if p.get("service") in s}|{p["ipv6_prefix"] for p in d.get("ipv6_prefixes",[]) if p.get("service") in s}
+for n in sorted(out): print("set_real_ip_from %s;" % n)' 2>/dev/null || true
+    grep -E '^set_real_ip_from' /etc/nginx/cloudflare.conf 2>/dev/null || true
+  } > "$f.tmp"
+  grep -q '^set_real_ip_from' "$f.tmp" || echo "set_real_ip_from 127.0.0.1;" >> "$f.tmp"
+  mv -f "$f.tmp" "$f"
+  return 0
+}
+
 check_reality_target() {
   local rt
   rt=$(timeout 10 openssl s_client -connect "$RE_TARGET" -servername "$RE_SNI" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
@@ -1001,7 +1055,7 @@ stage_configure_xray() {
   load_secrets
   if enabled re; then check_reality_target; fi
   local sniff='"sniffing": { "enabled": true, "destOverride": ["http","tls","quic"], "routeOnly": true }'
-  local behind='"sockopt": { "trustedXForwardedFor": ["X-Real-IP"] }'
+  local behind="\"sockopt\": { \"trustedXForwardedFor\": $TRUSTED_HDRS }"
   local direct='"sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 30, "tcpFastOpen": true }'
   local users="\"clients\": [{ \"id\": \"$UUID\", \"level\": 0 }], \"decryption\": \"$DEC\""
   local INB=() p id
@@ -1085,25 +1139,33 @@ stage_configure_xray() {
       $sniff
     }")
   fi
-  local joined="" n=0 quic_rule=""
+  local joined="" n=0 quic_rule="" api_port dns
   for p in "${INB[@]}"; do [ "$n" = 0 ] || joined+=","$'\n'; joined+="    $p"; n=$((n+1)); done
   if [ "$BLOCK_QUIC" = 1 ]; then quic_rule=',
       { "type": "field", "network": "udp", "port": "443", "outboundTag": "block" }'; fi
+  api_port=$(api_port_pick); dns=$(net_xray_dns)
+  mkdir -p "$XLOG_DIR"
+  # Luôn có: access log (agent biết IP khách, kích hoạt UUID), API + thống kê (agent thêm/gỡ UUID, đếm băng thông).
+  # Thiếu các mục này thì Neko Panel báo "Xray không phản hồi" và khách mới không dùng được.
   cat > "$XDIR/config.new.json" << XRAYEOF
 {
-  "log": { "loglevel": "warning", "access": "none" },
+  "log": { "loglevel": "warning", "access": "$XLOG_DIR/access.log" },
+  "api": { "tag": "api", "services": ["HandlerService", "StatsService"] },
+  "stats": {},
   "policy": {
-    "levels": { "0": { "handshake": 8, "connIdle": $CONN_IDLE } }
+    "levels": { "0": { "handshake": 8, "connIdle": $CONN_IDLE, "statsUserUplink": true, "statsUserDownlink": true } },
+    "system": { "statsInboundUplink": true, "statsInboundDownlink": true }
   },
   "dns": {
-    "servers": ["1.1.1.1", "8.8.8.8", "localhost"],
+    "servers": $dns,
     "queryStrategy": "UseIPv4",
     "enableParallelQuery": true,
     "serveStale": true,
     "serveExpiredTTL": 600
   },
   "inbounds": [
-$joined
+$joined,
+    { "tag": "api", "listen": "127.0.0.1", "port": $api_port, "protocol": "dokodemo-door", "settings": { "address": "127.0.0.1" } }
   ],
   "outbounds": [
     { "tag": "direct", "protocol": "freedom", "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4" } } },
@@ -1112,13 +1174,16 @@ $joined
   "routing": {
     "domainStrategy": "AsIs",
     "rules": [
+      { "type": "field", "inboundTag": ["api"], "outboundTag": "api" },
       { "type": "field", "ip": ["geoip:private"], "outboundTag": "block" },
       { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" }$quic_rule
     ]
   }
 }
 XRAYEOF
-  echo "Đã tạo $n inbound"
+  echo "Đã tạo $n inbound VLESS + cổng API 127.0.0.1:$api_port"
+  parse_patch < <(run_patch inspect "$XDIR/config.new.json" "$XLOG_DIR" "$api_port" 2>&1)
+  [ "$PATCH_CHANGED" = 0 ] || { echo "Cấu hình mới còn thiếu cho panel: ${PATCH_CHANGES[*]}"; return 1; }
 }
 
 listen_ports() {
@@ -1130,38 +1195,9 @@ listen_ports() {
 }
 
 stage_network_firewall() {
-  modprobe tcp_bbr 2>/dev/null || true
-  modprobe nf_conntrack 2>/dev/null || true
-  echo nf_conntrack > /etc/modules-load.d/neko.conf
-  echo "options nf_conntrack hashsize=65536" > /etc/modprobe.d/neko-conntrack.conf
-  [ -w /sys/module/nf_conntrack/parameters/hashsize ] && echo 65536 > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
-  cat > /etc/sysctl.d/99-neko.conf << 'SYSEOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_mtu_probing = 1
-net.core.rmem_max = 33554432
-net.core.wmem_max = 33554432
-net.ipv4.tcp_rmem = 4096 131072 33554432
-net.ipv4.tcp_wmem = 4096 65536 33554432
-net.ipv4.tcp_notsent_lowat = 16384
-net.ipv4.tcp_fastopen = 3
-net.core.somaxconn = 65535
-net.core.netdev_max_backlog = 16384
-net.ipv4.tcp_max_syn_backlog = 16384
-net.ipv4.ip_local_port_range = 10240 65535
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_max_tw_buckets = 262144
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
-fs.file-max = 2097152
-fs.nr_open = 2097152
-net.netfilter.nf_conntrack_max = 262144
-net.netfilter.nf_conntrack_tcp_timeout_established = 7200
-SYSEOF
-  sysctl -e --system >/dev/null 2>&1 || true
+  ( set +eE +o pipefail; trap - ERR; net_apply_auto quiet ) || true
+  echo "Tối ưu mạng: $(net_profile_label "$(net_get PROFILE)") (nước $(net_get COUNTRY), trễ tới VN $(net_get RTT_VN) ms)"
+  fix_log_owner; xray_logrotate
   mkdir -p /etc/systemd/system/xray.service.d /etc/systemd/system/nginx.service.d
   printf '[Service]\nLimitNOFILE=1048576\nLimitNPROC=65535\nTasksMax=infinity\nRestart=always\nRestartSec=3\n' > /etc/systemd/system/xray.service.d/neko-limits.conf
   if has_nginx; then printf '[Service]\nLimitNOFILE=1048576\nRestart=always\nRestartSec=3\n' > /etc/systemd/system/nginx.service.d/neko-limits.conf
@@ -1338,19 +1374,51 @@ for h in $DNS_HOSTS; do
   [[ $h =~ ^[0-9.]+$ ]] && { ok "$h là địa chỉ IP"; continue; }
   getent ahostsv4 "$h" >/dev/null && ok "$h có DNS" || bad "$h chưa có DNS"
 done
-echo "== Tối ưu hệ thống"
-for k in net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.tcp_slow_start_after_idle:0 net.ipv4.tcp_mtu_probing:1 net.ipv4.tcp_notsent_lowat:16384 net.ipv4.tcp_fastopen:3 net.core.somaxconn:65535; do
-  chk "${k%%:*}" "${k##*:}" "$(sysctl -n "${k%%:*}" 2>/dev/null)"
-done
+echo "== Tối ưu mạng"
+NE=$(grep -m1 '^NET_EXPECT=' /etc/neko-net.conf 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -n "$NE" ] || NE="net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.tcp_mtu_probing:1"
+for k in $NE; do chk "${k%%:*}" "${k##*:}" "$(sysctl -n "${k%%:*}" 2>/dev/null | tr -s '\t ' ' ')"; done
+IFC=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+if [ -n "$IFC" ] && command -v tc >/dev/null; then
+  QD=$(tc qdisc show dev "$IFC" 2>/dev/null)
+  if grep -q 'qdisc fq ' <<< "$QD"; then ok "card mạng $IFC dùng fq (BBR đẩy gói đều)"; else bad "card mạng $IFC chưa dùng fq: chạy nekomenu > 13 > 1"; fi
+fi
+if [ -f /etc/neko-agent.env ]; then
+  echo "== Neko Panel"
+  [ "$(systemctl is-active neko-agent 2>/dev/null)" = active ] && ok "neko-agent đang chạy" || bad "neko-agent không chạy (journalctl -u neko-agent -n 30)"
+  XS=$(grep -m1 '^XRAY_SERVER=' /etc/neko-agent.env | cut -d= -f2); XS=${XS:-127.0.0.1:10085}
+  XB=$(grep -m1 '^XRAY_BIN=' /etc/neko-agent.env | cut -d= -f2); XB=${XB:-xray}
+  if "$XB" api statsquery --server="$XS" >/dev/null 2>&1; then ok "API Xray $XS trả lời (panel thấy 'Xray đang chạy')"
+  else bad "API Xray $XS không trả lời: panel sẽ báo 'Xray không phản hồi'. Sửa: neko-heal"; fi
+  [ "$(systemctl is-active neko-heal.timer 2>/dev/null)" = active ] && ok "Agent tự chữa đang bật" || bad "Agent tự chữa đang tắt (bật: nekomenu > 12)"
+fi
 CHECKEOF
   chmod +x /usr/local/bin/neko-check
 }
+self_path() {
+  local s; s=$(readlink -f "$0" 2>/dev/null || true)
+  if [ -f "$s" ] && [[ $s != /dev/* && $s != /proc/* ]]; then printf '%s' "$s"
+  elif [ -f "$SHARE/neko-setup.sh" ]; then printf '%s' "$SHARE/neko-setup.sh"; fi
+  return 0
+}
+# chép script vào $SHARE; chạy bằng "bash <(curl ...)" thì tải bản đầy đủ từ GitHub (trước đây bỏ qua nên nekomenu báo thiếu tệp)
+install_self() {
+  local s t; mkdir -p "$SHARE"
+  s=$(readlink -f "$0" 2>/dev/null || true)
+  if [ -f "$s" ] && [[ $s != /dev/* && $s != /proc/* ]]; then
+    [ "$s" = "$SHARE/neko-setup.sh" ] || install -m 755 "$s" "$SHARE/neko-setup.sh"
+    return 0
+  fi
+  t=$(mktemp)
+  if curl -fsSL -m 60 -o "$t" "$SELF_URL" && bash -n "$t" && grep -q '^VERSION=' "$t"; then
+    install -m 755 "$t" "$SHARE/neko-setup.sh"; rm -f "$t"; return 0
+  fi
+  rm -f "$t"; echo "Không tải được $SELF_URL để cài lệnh nekomenu" >&2; return 1
+}
 install_commands() {
-  mkdir -p "$SHARE"
-  local self; self=$(readlink -f "$0" 2>/dev/null || true)
-  if [ -f "$self" ] && [[ $self != /dev/* && $self != /proc/* && $self != "$SHARE/neko-setup.sh" ]]; then install -m 755 "$self" "$SHARE/neko-setup.sh"; fi
+  install_self || true
   local c f
-  for c in "neko-uuid:--new-uuid" "neko-uninstall:--uninstall" "neko-cert:--cert" "nekomenu:--menu"; do
+  for c in "neko-uuid:--new-uuid" "neko-uninstall:--uninstall" "neko-cert:--cert" "nekomenu:--menu" "neko-join:--join" "neko-heal:--heal" "neko-net:--net"; do
     f=/usr/local/bin/${c%%:*}
     cat > "$f" << WRAPEOF
 #!/usr/bin/env bash
@@ -1390,8 +1458,20 @@ stage_verify() {
   echo "Các dịch vụ và cổng đều hoạt động"
 }
 
+cfg_tag() {
+  case $1 in
+    cf80)  echo "vless-ws-$(path_idx "$CF80_PATH")" ;;
+    cf443) echo "vless-ws-$(path_idx "$CF443_PATH")" ;;
+    ws)    echo "vless-ws-$(path_idx "$WS_PATH")" ;;
+    xq)    echo vless-xhttp-xq ;;
+    xa)    echo vless-xhttp-xa ;;
+    re)    echo vless-reality ;;
+    tcp)   echo vless-tcp-http ;;
+  esac
+}
 stage_links() {
   load_secrets
+  compute_routes
   local x xp tp=""
   x=$(urlenc "{\"xPaddingBytes\":\"$XPAD\"}")
   xp=$(urlenc "{\"xPaddingBytes\":\"$XPAD\",\"scMinPostsIntervalMs\":\"$POST_MS\"}")
@@ -1407,6 +1487,13 @@ stage_links() {
     if enabled tcp;   then echo "vless://$UUID@$TCP_ADDR:$TCP_PORT?encryption=$ENCP&security=none&type=tcp&headerType=http&host=$TCP_HOST$tp#$(urlenc "$(cfg_name tcp)")"; fi
   } > "$LINKS"
   chmod 600 "$LINKS"
+  local id lk
+  for id in "${CFG_IDS[@]}"; do
+    enabled "$id" || continue
+    lk=$(grep -m1 "#$(urlenc "$(cfg_name "$id")")\$" "$LINKS" || true)
+    [ -z "$lk" ] || printf '%s\t%s\t%s\n' "$(cfg_tag "$id")" "$(cfg_name "$id")" "$lk"
+  done > "$LINKS_TSV"
+  chmod 600 "$LINKS_TSV"
   echo "Đã tạo $(wc -l < "$LINKS") link"
 }
 
@@ -1463,8 +1550,8 @@ run_installation() {
   run_stage "Cài các gói phụ thuộc (nginx, curl, ...)" stage_install_deps
   run_stage "Cài đặt và chuẩn bị Xray-core"           stage_install_xray
   run_stage "Cấu hình Nginx và trang mạo danh"        stage_configure_nginx
-  run_stage "Tạo các inbound VLESS"                   stage_configure_xray
-  run_stage "Áp dụng cài đặt mạng, tường lửa, công cụ" stage_network_tools
+  run_stage "Tối ưu mạng theo vị trí, tường lửa, công cụ" stage_network_tools
+  run_stage "Tạo các inbound VLESS (kèm API cho panel)" stage_configure_xray
   run_stage "Kiểm tra tính hợp lệ của file cấu hình"  stage_validate
   run_stage "Khởi động lại các dịch vụ"               stage_restart
   run_stage "Kiểm tra trạng thái dịch vụ và cổng"     stage_verify
@@ -1509,6 +1596,14 @@ CFGUIDE
   if [ "$VLESS_ENC" = 1 ]; then echo "App            : mọi link dùng VLESS Encryption, app cần chạy Xray-core 25.9.5 trở lên"; fi
   echo "Firewall của nhà cung cấp VPS: mở TCP 22 và $(listen_ports)"
   echo
+  if [ -n "${NEKO_JOINING:-}" ]; then
+    echo "Neko Panel     : cài xong cấu hình, tiếp tục đưa VPS lên panel..."
+  elif [ -f "$AGENT_ENV" ]; then
+    echo "Neko Panel     : VPS đã ở trên panel; agent tự nạp lại UUID của khách sau vài giây. Cấu hình mới vẫn giữ API/thống kê cho panel."
+    echo "                 Tên cổng (tag) đổi thì vào panel phân loại lại cấu hình của VPS này."
+  else
+    echo "Neko Panel     : đưa VPS lên panel bằng ${C_B}neko-join${C_0} (hoặc nekomenu > 11), nhập mật khẩu tạo trên panel."
+  fi
   echo "Xong. Mở menu lệnh: ${C_B}nekomenu${C_0} | Kiểm tra: neko-check | Xem tải: neko-diag | Đổi chứng chỉ: neko-cert | Đổi UUID: neko-uuid | Gỡ: neko-uninstall"
   echo "Cấu hình đã nhập được lưu ở $SAVED (chạy lại: bash $0 -c $SAVED)"
 }
@@ -1566,7 +1661,8 @@ do_uninstall() {
   Sẽ xoá:
     - Cấu hình Xray ($CONF) và các bản sao lưu; dừng dịch vụ xray
     - Cấu hình nginx do script tạo (site vpn, neko.conf, danh sách IP Cloudflare), trang mạo danh $DECOY
-    - Tối ưu hệ thống (sysctl, giới hạn file, drop-in systemd)
+    - Tối ưu hệ thống (sysctl, qdisc, initcwnd, RPS, giới hạn file, drop-in systemd)
+    - Neko Agent và tự chữa (VPS sẽ hiện "mất kết nối" trên panel, xoá bằng nút "Xoá VPS")
     - Quy tắc ufw do script mở: $(state_get UFW_PORTS)
     - UUID/khoá ($ENVF), cấu hình đã lưu ($SAVED), link ($LINKS), nhật ký, lệnh nekomenu/neko-check/neko-diag/neko-cert/neko-uuid/neko-uninstall
 LIST
@@ -1606,6 +1702,8 @@ LIST
   else
     systemctl disable xray 2>/dev/null
   fi
+  ( set +eE +o pipefail; trap - ERR; agent_uninstall >/dev/null 2>&1; net_revert >/dev/null 2>&1 ) || true
+  rm -f "$HEAL_CONF" "$HEAL_LOG" "$NET_CONF" /etc/logrotate.d/xray-neko /etc/nginx/neko-cloudfront.conf "$LINKS_TSV"
   rm -f "$CONF" "$XDIR/config.new.json" "$CONF".bak-* "$ENVF".bak-*
   rm -f /etc/sysctl.d/99-neko.conf /etc/modules-load.d/neko.conf /etc/modprobe.d/neko-conntrack.conf /etc/security/limits.d/99-neko.conf \
         /etc/systemd/system/xray.service.d/neko-limits.conf /etc/systemd/system/nginx.service.d/neko-limits.conf
@@ -1615,7 +1713,7 @@ LIST
   if command -v ufw >/dev/null; then for p in $(state_get UFW_PORTS); do ufw delete allow "$p/tcp" >/dev/null 2>&1; done; fi
   rm -f "$ENVF" "$SAVED" "$LINKS" "$STATE" /root/nginx-vpn.bak-* /root/nginx.conf.orig "$LOG" /tmp/neko-setup.log /etc/neko-check.conf \
         /usr/local/bin/neko-check /usr/local/bin/neko-diag /usr/local/bin/neko-uuid /usr/local/bin/neko-uninstall /usr/local/bin/neko-cert \
-        /usr/local/bin/nekomenu
+        /usr/local/bin/nekomenu /usr/local/bin/neko-join /usr/local/bin/neko-heal /usr/local/bin/neko-net
   rm -rf "$SHARE"
   if [ "$cert_rm" = 1 ]; then
     rm -f "$CERT_FILE" "$KEY_FILE" "$CERT_FILE".bak-* "$KEY_FILE".bak-*
@@ -1630,6 +1728,1835 @@ LIST
 NOTE
 }
 
+# =============================================================================
+#  NEKO PANEL: đưa VPS lên panel, Neko Agent, tự chữa, tối ưu mạng (v8)
+# =============================================================================
+relaxed() { ( set +eE +o pipefail; trap - ERR; "$@" ); }
+
+emit_agent_py() {
+cat <<'NEKO_AGENT_PY_EOF'
+#!/usr/bin/env python3
+"""Neko Agent v2.5: đồng bộ UUID từ Neko Panel vào các inbound VLESS của node, tách theo gói (Việt Nam / Japan).
+v2.2: bỏ qua IP của CDN (Cloudflare/CloudFront) và IP nội bộ khi đếm IP khách, báo về panel nếu nginx chưa chuyển IP thật.
+v2.3: phân biệt kết nối thật với kiểm tra mạng (Real Delay/HTTP check: đích là gstatic/generate_204...), IP chỉ kiểm tra
+      mạng không tính là khách; bỏ qua IP của chính các node (khách kiểm tra qua tunnel của node khác);
+      kết nối thật đi qua CDN vẫn kích hoạt UUID; thêm lệnh chẩn đoán:  agent.py --diag [số giây]
+v2.4: báo về panel băng thông thực tế và số UUID đang kết nối của TỪNG cổng (inbound) để vẽ bảng thống kê theo cấu hình.
+      Cần Xray bật policy.system.statsInboundUplink/statsInboundDownlink (trình cài node tự bật).
+v2.5: báo về panel các lần "tự chữa" (neko-heal sửa lại cấu hình Xray bị mất API/thống kê); VPS đã bị xoá khỏi panel
+      (panel trả 410) thì agent tạm nghỉ 5 phút giữa các lần thử để không gọi panel liên tục."""
+import os, sys, re, json, time, bisect, ipaddress, subprocess, tempfile, urllib.request, urllib.error
+
+PANEL_URL = os.environ.get("PANEL_URL", "").rstrip("/")
+TOKEN = os.environ.get("AGENT_TOKEN", "")
+NODE = os.environ.get("NODE_NAME", "node")
+XRAY = os.environ.get("XRAY_BIN", "/usr/local/bin/xray")
+SERVER = os.environ.get("XRAY_SERVER", "127.0.0.1:10085")
+CONFIG = os.environ.get("XRAY_CONFIG", "/usr/local/etc/xray/config.json")
+# Để trống = tự tìm mọi inbound vless trong config. Muốn giới hạn thì ghi: INBOUND_TAGS=vless-ws,vless-xhttp
+TAGS = [t.strip() for t in os.environ.get("INBOUND_TAGS", "").split(",") if t.strip()]
+LOG = os.environ.get("ACCESS_LOG", "/var/log/xray/access.log")
+INTERVAL = int(os.environ.get("INTERVAL", "5"))
+DRY = "--dry" in sys.argv
+CDN_CACHE = os.environ.get("CDN_CACHE", "/var/lib/neko-agent/cdn.json")
+CDN_REFRESH = 86400   # tải lại danh sách IP CDN mỗi ngày
+SELF_REFRESH = 3600   # dò lại IP công khai của chính node mỗi giờ
+VERSION = "2.5"
+HEAL_STATE = os.environ.get("HEAL_STATE", "/var/lib/neko-agent/heal.json")
+gone_until = 0   # panel báo VPS đã bị xoá (410): nghỉ tới thời điểm này
+
+# Máy chủ mà các app VPN/hệ điều hành dùng để KIỂM TRA mạng (Real Delay, HTTP check, captive portal...).
+# Kết nối tới các đích này không được tính là thiết bị đang dùng VPN. Thêm bớt bằng PROBE_HOSTS=a.com,b.com trong /etc/neko-agent.env
+PROBE_HOSTS = {"www.gstatic.com", "connectivitycheck.gstatic.com", "connectivitycheck.android.com", "clients3.google.com",
+               "cp.cloudflare.com", "captive.apple.com", "www.msftconnecttest.com", "www.msftncsi.com",
+               "detectportal.firefox.com", "connectivity-check.ubuntu.com", "nmcheck.gnome.org", "network-test.debian.org",
+               "www.v2fly.org", "www.apple.com.edgekey.net"}
+PROBE_HOSTS |= {h.strip().lower() for h in os.environ.get("PROBE_HOSTS", "").split(",") if h.strip()}
+PROBE_HTTP_ONLY = {"www.google.com", "google.com"}   # chỉ cổng 80 (generate_204) mới là kiểm tra, cổng 443 là duyệt web thật
+# IP công khai của node, ghi tay nếu máy ở sau NAT:  NODE_PUBLIC_IPS=1.2.3.4,2001:db8::1
+NODE_PUBLIC_IPS = [x.strip() for x in os.environ.get("NODE_PUBLIC_IPS", "").split(",") if x.strip()]
+
+# Dải IP Cloudflare (https://www.cloudflare.com/ips/) - dùng sẵn khi chưa tải được bản mới
+CF_DEFAULT = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+              "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+              "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+              "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+              "2a06:98c0::/29", "2c0f:f248::/32"]
+
+# Chỉ quản lý các UUID do panel tạo (email dạng 8 ký tự hex + @neko). UUID cũ khác sẽ không bị đụng tới.
+MANAGED = re.compile(r"^[0-9a-f]{8}@neko$")
+LINE = re.compile(r"from (\S+) accepted (\S+)(?: \[([^\]]*)\])?.*?email: (\S+)")
+STAT = re.compile(r"^user>>>(.+?)>>>traffic>>>(uplink|downlink)$")
+INB = re.compile(r"^inbound>>>(.+?)>>>traffic>>>(uplink|downlink)$")
+
+pending_usage = {}   # email -> {"up": n, "down": n}, giữ lại cho tới khi gửi thành công
+pending_ips = {}     # email -> {ip: [kết nối thật, kết nối kiểm tra mạng]}
+pending_act = set()  # email có kết nối thật nhưng IP là của CDN/nội bộ (không đếm được IP)
+pending_inb = {}     # tag inbound -> {"up": n, "down": n}: băng thông thực tế của từng cổng, giữ lại tới khi gửi thành công
+pending_conn = {}    # tag inbound -> {email}: UUID có kết nối thật (không phải kiểm tra mạng) qua cổng đó
+inb_ok = False       # lần hỏi statsquery gần nhất có thấy bộ đếm của inbound không (policy.system.statsInbound*)
+self_ips = []        # IP công khai của chính node
+self_at = 0
+infra_tbl = {4: ([], []), 6: ([], [])}   # IP của các node (và IP admin bỏ qua) do panel gửi về
+xray_ok = None       # True/False: lần hỏi statsquery gần nhất có thành công không
+log_pos = None
+skipped = {"cdn": 0, "local": 0, "infra": 0, "probe": 0}   # số dòng log bị bỏ qua từ lần gửi trước
+cdn_tbl = {4: ([], []), 6: ([], [])}   # bảng dải IP CDN đã sắp xếp: (đầu dải, cuối dải)
+cdn_at = 0
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def xray(args, timeout=15):
+    try:
+        p = subprocess.run([XRAY, "api"] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, universal_newlines=True)
+        return p.returncode, p.stdout
+    except Exception as e:
+        return 1, str(e)
+
+
+def http_get(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "NekoAgent/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+def build_cdn(nets):
+    tb = {4: [], 6: []}
+    for n in nets:
+        try:
+            x = ipaddress.ip_network(n.strip(), strict=False)
+        except ValueError:
+            continue
+        tb[x.version].append((int(x.network_address), int(x.broadcast_address)))
+    out = {}
+    for v, lst in tb.items():
+        lst.sort()
+        merged = []
+        for a, b in lst:
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        out[v] = ([a for a, _ in merged], [b for _, b in merged])
+    return out
+
+
+def load_cdn():
+    """Danh sách dải IP của Cloudflare + CloudFront: tải mỗi ngày, lưu đệm ra đĩa, lỗi thì dùng bản cũ."""
+    global cdn_tbl, cdn_at
+    now = time.time()
+    if now - cdn_at < CDN_REFRESH:
+        return
+    cdn_at = now
+    nets = []
+    try:
+        nets += http_get("https://www.cloudflare.com/ips-v4").split()
+        nets += http_get("https://www.cloudflare.com/ips-v6").split()
+    except Exception as e:
+        log("khong tai duoc IP Cloudflare:", e)
+    try:
+        d = json.loads(http_get("https://ip-ranges.amazonaws.com/ip-ranges.json", 40))
+        nets += [p["ip_prefix"] for p in d.get("prefixes", []) if p.get("service") == "CLOUDFRONT"]
+        nets += [p["ipv6_prefix"] for p in d.get("ipv6_prefixes", []) if p.get("service") == "CLOUDFRONT"]
+    except Exception as e:
+        log("khong tai duoc IP CloudFront:", e)
+    if len(nets) > 20:
+        try:
+            os.makedirs(os.path.dirname(CDN_CACHE), exist_ok=True)
+            with open(CDN_CACHE + ".tmp", "w") as f:
+                json.dump(nets, f)
+            os.replace(CDN_CACHE + ".tmp", CDN_CACHE)
+        except Exception as e:
+            log("khong luu duoc", CDN_CACHE, e)
+    else:
+        try:
+            with open(CDN_CACHE) as f:
+                nets = json.load(f)
+        except Exception:
+            nets = []
+        if not nets:
+            cdn_at = now - CDN_REFRESH + 600   # thử tải lại sau 10 phút
+    cdn_tbl = build_cdn(set(nets) | set(CF_DEFAULT))
+    log("danh sach IP CDN: %d dai IPv4, %d dai IPv6" % (len(cdn_tbl[4][0]), len(cdn_tbl[6][0])))
+
+
+def ip_kind(ip):
+    """'ok' = IP khách thật, 'cdn' = IP của Cloudflare/CloudFront, 'local' = IP nội bộ, None = không phải IP."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    if a.is_loopback or a.is_private or a.is_link_local or a.is_unspecified:
+        return "local"
+    for tbl, name in ((infra_tbl, "infra"), (cdn_tbl, "cdn")):
+        starts, ends = tbl[a.version]
+        i = bisect.bisect_right(starts, int(a)) - 1
+        if i >= 0 and int(a) <= ends[i]:
+            return name
+    return "ok"
+
+
+def set_infra(items):
+    """Nhận danh sách IP/dải IP của các node từ panel. IPv6 đơn lẻ nới thành /64 (khách thoát ra từ cùng /64)."""
+    global infra_tbl
+    nets = []
+    for x in items or []:
+        try:
+            n = ipaddress.ip_network(str(x).strip(), strict=False)
+        except ValueError:
+            continue
+        if n.version == 6 and n.prefixlen > 64:
+            n = ipaddress.ip_network("%s/64" % n.network_address, strict=False)
+        nets.append(str(n))
+    infra_tbl = build_cdn(nets)
+
+
+def detect_self_ips():
+    """IP công khai của chính node: đọc từ card mạng, bổ sung bằng dịch vụ hỏi IP (nếu máy ở sau NAT)."""
+    global self_ips, self_at
+    now = time.time()
+    if now - self_at < SELF_REFRESH:
+        return
+    self_at = now
+    found = set(NODE_PUBLIC_IPS)
+    try:
+        p = subprocess.run(["ip", "-o", "addr", "show", "scope", "global"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=5, universal_newlines=True)
+        for m in re.finditer(r"inet6? ([0-9a-fA-F:.]+)/\d+", p.stdout):
+            found.add(m.group(1))
+    except Exception:
+        pass
+    for url in ("https://api.ipify.org", "https://api6.ipify.org"):
+        try:
+            found.add(http_get(url, 6).strip())
+        except Exception:
+            pass
+    ok = []
+    for x in found:
+        try:
+            if ipaddress.ip_address(x).is_global:
+                ok.append(x)
+        except ValueError:
+            continue
+    if ok:
+        self_ips = sorted(set(ok))
+        log("IP cong khai cua node:", ", ".join(self_ips))
+
+
+def parse_dest(d):
+    """'tcp:www.gstatic.com:443' -> ('www.gstatic.com', 443)."""
+    for pre in ("tcp:", "udp:"):
+        if d.startswith(pre):
+            d = d[len(pre):]
+    try:
+        if d.startswith("["):
+            host, _, rest = d[1:].partition("]")
+            return host.lower(), int(rest.lstrip(":") or 0)
+        host, _, port = d.rpartition(":")
+        return host.lower(), int(port)
+    except ValueError:
+        return d.lower(), 0
+
+
+def is_probe(host, port):
+    """Đích này có phải là kiểm tra mạng (Real Delay/HTTP check/captive portal) không."""
+    if host in PROBE_HOSTS:
+        return True
+    return host in PROBE_HTTP_ONLY and port == 80
+
+
+def parse_line(line):
+    """Dòng access log -> (ip khách, đích, cổng, tag inbound, email) hoặc None."""
+    m = LINE.search(line)
+    if not m:
+        return None
+    ip, dest, tag, email = m.group(1), m.group(2), m.group(3) or "", m.group(4)
+    if not MANAGED.match(email):
+        return None
+    for pre in ("tcp:", "udp:"):
+        if ip.startswith(pre):
+            ip = ip[len(pre):]
+    if ip.startswith("["):                      # [IPv6]:port
+        ip = ip[1:].split("]", 1)[0]
+    elif ip.count(":") == 1:                    # IPv4:port
+        ip = ip.rsplit(":", 1)[0]
+    host, port = parse_dest(dest)
+    return ip, host, port, re.split(r"\s*(?:>>|->)\s*", tag, maxsplit=1)[0].strip(), email
+
+
+def read_log():
+    """Đọc phần log mới, ghi nhận IP theo email."""
+    global log_pos
+    try:
+        size = os.path.getsize(LOG)
+    except OSError:
+        return
+    if log_pos is None or size < log_pos:   # lần đầu hoặc log vừa bị xoay vòng
+        log_pos = size if log_pos is None else 0
+    if size == log_pos:
+        return
+    with open(LOG, "r", errors="ignore") as f:
+        f.seek(log_pos)
+        data = f.read(8 * 1024 * 1024)
+        log_pos = f.tell()
+    for line in data.splitlines():
+        r = parse_line(line)
+        if not r:
+            continue
+        ip, host, port, tag, email = r
+        probe = is_probe(host, port)
+        if tag and not probe:               # UUID này đang dùng cổng này (kể cả khi đi qua CDN, không biết IP khách)
+            pending_conn.setdefault(tag, set()).add(email)
+        k = ip_kind(ip)
+        if k is None:
+            continue
+        if k != "ok":                       # IP của CDN/nội bộ/node: không đếm IP, nhưng kết nối thật vẫn là khách đang dùng
+            skipped[k] += 1
+            if not probe:
+                pending_act.add(email)
+            continue
+        if probe:
+            skipped["probe"] += 1
+        pending_ips.setdefault(email, {}).setdefault(ip, [0, 0])[1 if probe else 0] += 1
+
+
+def read_stats():
+    """Lấy lượng dùng và đặt bộ đếm của Xray về 0 (nhận phần chênh lệch)."""
+    global xray_ok, inb_ok
+    rc, out = xray(["statsquery", "--server=" + SERVER, "-reset"])
+    xray_ok = (rc == 0)
+    if rc != 0:
+        log("statsquery loi:", out.strip()[:200])
+        return
+    try:
+        stats = json.loads(out).get("stat", [])
+    except Exception:
+        log("statsquery tra ve du lieu la:", out.strip()[:200])
+        return
+    seen_inb = False
+    for s in stats:
+        name = s.get("name", "")
+        mi = INB.match(name)
+        if mi:                                  # băng thông của cả cổng (mọi UUID cộng lại)
+            seen_inb = True
+            if mi.group(1) != "api":
+                d = pending_inb.setdefault(mi.group(1), {"up": 0, "down": 0})
+                d["up" if mi.group(2) == "uplink" else "down"] += max(0, int(s.get("value", 0) or 0))
+            continue
+        m = STAT.match(name)
+        if not m or not MANAGED.match(m.group(1)):
+            continue
+        d = pending_usage.setdefault(m.group(1), {"up": 0, "down": 0})
+        d["up" if m.group(2) == "uplink" else "down"] += int(s.get("value", 0) or 0)
+    inb_ok = seen_inb
+
+
+def sysinfo():
+    mem = load = None
+    try:
+        m = {}
+        for l in open("/proc/meminfo"):
+            k, v = l.split(":", 1)
+            m[k] = int(v.split()[0])
+        mem = round(100.0 * (m["MemTotal"] - m["MemAvailable"]) / m["MemTotal"], 1)
+    except Exception:
+        pass
+    try:
+        load = float(open("/proc/loadavg").read().split()[0])
+    except Exception:
+        pass
+    return mem, load
+
+
+def heal_info():
+    """Đọc kết quả gần nhất của neko-heal (tự chữa cấu hình Xray) để báo lên panel."""
+    try:
+        with open(HEAL_STATE) as f:
+            d = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k in ("last", "n24", "on"):
+        try:
+            out[k] = int(d.get(k) or 0)
+        except (TypeError, ValueError):
+            out[k] = 0
+    out["why"] = str(d.get("why") or "")[:160]
+    out["ok"] = bool(d.get("ok", True))
+    return out
+
+
+def sync(tags):
+    global gone_until
+    mem, load = sysinfo()
+    ips, hits, probe = {}, {}, {}
+    for email, d in pending_ips.items():
+        for ip, (n, p) in d.items():
+            if n > 0:                      # có kết nối thật: thiết bị của khách
+                ips.setdefault(email, []).append(ip)
+                hits.setdefault(email, {})[ip] = n
+            elif p > 0:                    # chỉ kiểm tra mạng: không tính
+                probe.setdefault(email, []).append(ip)
+    payload = {"node": NODE, "inbounds": tags, "usage": pending_usage,
+               "ips": {k: sorted(v) for k, v in ips.items()}, "hits": hits,
+               "probe": {k: sorted(v) for k, v in probe.items()}, "act": sorted(pending_act),
+               "xray_ok": xray_ok, "mem": mem, "load": load,
+               "cdn": skipped["cdn"], "local": skipped["local"], "ver": VERSION, "inb": inb_ok,
+               "inb_usage": {t: v for t, v in pending_inb.items() if not tags or t in tags},
+               "conn": {t: sorted(v) for t, v in pending_conn.items() if not tags or t in tags}}
+    if self_ips:
+        payload["self_ips"] = self_ips
+    hi = heal_info()
+    if hi:
+        payload["heal"] = hi
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(PANEL_URL + "/api/agent/sync", data=body, method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "NekoAgent/" + VERSION,
+                                          "Authorization": "Bearer " + TOKEN})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        log("panel tra ve loi", e.code)
+        if e.code == 410:
+            log("VPS nay da bi xoa khoi panel: tam nghi 5 phut. Chay lai: nekomenu > Dua VPS len Neko Panel")
+            gone_until = time.time() + 300
+        return None
+    except Exception as e:
+        log("khong noi duoc panel:", e); return None
+    pending_usage.clear()
+    pending_ips.clear()
+    pending_act.clear()
+    if tags:                         # nếu chưa đọc được danh sách cổng thì giữ lại, gửi ở lần sau
+        pending_inb.clear()
+    pending_conn.clear()
+    if skipped["cdn"] or skipped["local"]:
+        log("bo qua IP khong phai cua khach: CDN=%d, noi bo=%d (kiem tra nginx co chuyen IP that cho Xray)" % (skipped["cdn"], skipped["local"]))
+    if skipped["infra"] or skipped["probe"]:
+        log("khong tinh vao so IP: IP cua node=%d dong, kiem tra mang (Real Delay/HTTP check)=%d dong" % (skipped["infra"], skipped["probe"]))
+    for k in skipped:
+        skipped[k] = 0
+    set_infra(data.get("infra_ips"))
+    return data.get("users", []), data.get("inbound_tiers") or {}
+
+
+def inbounds():
+    """Đọc config Xray: trả về {tag: {"port":..,"flow":..}} của các inbound VLESS cần quản lý."""
+    try:
+        with open(CONFIG) as f:
+            c = json.load(f)
+    except Exception as e:
+        log("khong doc duoc config:", e)
+        return None
+    res = {}
+    for i in c.get("inbounds", []):
+        tag = i.get("tag") or ""
+        if i.get("protocol") != "vless" or not tag or tag == "api":
+            continue
+        if TAGS and tag not in TAGS:
+            continue
+        flows = [x.get("flow") for x in i.get("settings", {}).get("clients", []) if x.get("flow")]
+        res[tag] = {"port": int(i.get("port") or 1), "flow": flows[0] if flows else ""}
+    return res
+
+
+def current_users(tag):
+    rc, out = xray(["inbounduser", "--server=" + SERVER, "-tag=" + tag])
+    if rc != 0:
+        log("inbounduser", tag, "loi:", out.strip()[:200])
+        return None
+    return set(re.findall(r'email"?\s*[:=]\s*"([^"]+)"', out))
+
+
+def add_users(tag, ib, users):
+    for i in range(0, len(users), 50):
+        part = users[i:i + 50]
+        clients = []
+        for u in part:
+            cl = {"id": u["uuid"], "email": u["email"], "level": 0}
+            if ib["flow"]:
+                cl["flow"] = ib["flow"]
+            clients.append(cl)
+        cfg = {"inbounds": [{"tag": tag, "listen": "127.0.0.1", "port": ib["port"], "protocol": "vless",
+                             "settings": {"decryption": "none", "clients": clients}}]}
+        if DRY:
+            log("[dry]", tag, "them", [u["email"] for u in part]); continue
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(cfg, f)
+        rc, out = xray(["adu", "--server=" + SERVER, f.name])
+        os.unlink(f.name)
+        log(tag, "them", len(part), "user" if rc == 0 else "LOI: " + out.strip()[:200])
+
+
+def remove_users(tag, emails):
+    for i in range(0, len(emails), 50):
+        part = emails[i:i + 50]
+        if DRY:
+            log("[dry]", tag, "go", part); continue
+        rc, out = xray(["rmu", "--server=" + SERVER, "-tag=" + tag] + part)
+        log(tag, "go", len(part), "user" if rc == 0 else "LOI: " + out.strip()[:200])
+
+
+def cycle():
+    if time.time() < gone_until:
+        return
+    load_cdn()
+    detect_self_ips()
+    read_log()
+    read_stats()
+    ibs = inbounds()
+    res = sync(list(ibs) if ibs else [])     # đúng thứ tự trong file cấu hình Xray
+    if res is None:
+        return                      # panel không liên lạc được: giữ nguyên, không gỡ gì
+    desired, tiers = res
+    if not ibs:
+        return
+    users = {u["email"]: u for u in desired if MANAGED.match(u["email"])}
+    for tag, ib in ibs.items():
+        region = tiers.get(tag, "all")          # cổng này dành cho gói nào (all = mọi gói)
+        want = {e: u for e, u in users.items()
+                if region == "all" or ("japan" if u.get("tier") == "japan" else "vietnam") == region}
+        have = current_users(tag)
+        if have is None:
+            continue
+        add = [want[e] for e in want if e not in have]
+        rem = [e for e in have if MANAGED.match(e) and e not in want]
+        if add:
+            add_users(tag, ib, add)
+        if rem:
+            remove_users(tag, rem)
+
+
+def diag(seconds):
+    """Chẩn đoán IP: theo dõi access log trong N giây (trong lúc bạn bấm Real Delay/Ping trên điện thoại), rồi in bảng
+    từng IP đã xuất hiện, agent phân loại nó là gì và có được tính là thiết bị của khách hay không."""
+    from collections import Counter
+    load_cdn()
+    detect_self_ips()
+    if PANEL_URL and TOKEN:      # lấy danh sách IP các node khác từ panel (không bắt buộc)
+        try:
+            req = urllib.request.Request(PANEL_URL + "/api/agent/sync", data=json.dumps({"node": NODE}).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                set_infra(json.loads(r.read().decode()).get("infra_ips"))
+        except Exception as e:
+            print("(khong lay duoc danh sach IP node tu panel: %s)" % e)
+    if not infra_tbl[4][0] and not infra_tbl[6][0]:      # không có panel: ít nhất cũng loại IP của chính node này
+        set_infra(self_ips)
+    print("=== Neko Agent v%s: chan doan IP, theo doi %d giay ===" % (VERSION, seconds))
+    print("Node: %s | access log: %s" % (NODE, LOG))
+    print("IP cong khai cua node:", ", ".join(self_ips) or "(khong do duoc)")
+    print(">>> BAY GIO hay bam tren dien thoai: 'Kiem tra do tre thuc (HTTP)' tat ca server, roi 'Ping tat ca'. <<<\n")
+    try:
+        f = open(LOG, "r", errors="ignore")
+    except OSError as e:
+        sys.exit("Khong mo duoc access log %s: %s" % (LOG, e))
+    f.seek(0, 2)
+    rows = {}
+    total = 0
+    end = time.time() + seconds
+    while time.time() < end:
+        line = f.readline()
+        if not line:
+            time.sleep(0.4)
+            continue
+        r = parse_line(line)
+        if not r:
+            continue
+        ip, host, port, tag, email = r
+        k = ip_kind(ip)
+        if k is None:
+            continue
+        total += 1
+        d = rows.setdefault(ip, {"kind": k, "real": 0, "probe": 0, "tags": Counter(), "dest": Counter(), "users": set()})
+        d["probe" if is_probe(host, port) else "real"] += 1
+        d["tags"][tag or "?"] += 1
+        d["dest"]["%s:%d" % (host, port)] += 1
+        d["users"].add(email)
+    f.close()
+    names = {"ok": "IP khach", "cdn": "IP cua CDN Cloudflare/CloudFront", "local": "IP noi bo 127.0.0.1/10.x", "infra": "IP cua mot node Neko"}
+    if not rows:
+        print("Khong co dong log nao trong %d giay." % seconds)
+        print("- Neu ban da bam Real Delay: kiem tra Xray co ghi access log khong (file %s co tang khong)." % LOG)
+        print("- Neu ban chi bam 'Ping' (TCP/ICMP): dung nhu mong doi, Ping khong di vao giao thuc VLESS nen Xray khong ghi gi,")
+        print("  vi vay Ping khong the lam tang so IP.")
+        return
+    counted_ips = []
+    print("%-40s %6s %6s %8s  %s" % ("IP", "Tong", "That", "Kiem tra", "Phan loai / cong vao / dich noi bat"))
+    for ip, d in sorted(rows.items(), key=lambda kv: -(kv[1]["real"] + kv[1]["probe"])):
+        n = d["real"] + d["probe"]
+        if d["kind"] == "ok" and d["real"] > 0:
+            verdict = "TINH la thiet bi cua khach"
+            counted_ips.append(ip)
+        elif d["kind"] == "ok":
+            verdict = "KHONG TINH (chi kiem tra mang)"
+        elif d["real"] > 0:
+            verdict = "KHONG TINH IP (%s), nhung ket noi that van kich hoat UUID" % names[d["kind"]]
+        else:
+            verdict = "KHONG TINH (%s)" % names[d["kind"]]
+        print("%-40s %6d %6d %8d  %s" % (ip[:40], n, d["real"], d["probe"], verdict))
+        print("    cong vao: %s | dich: %s" % (", ".join(t for t, _ in d["tags"].most_common(3)),
+                                              ", ".join("%s x%d" % x for x in d["dest"].most_common(3))))
+    nets = set()
+    for ip in counted_ips:
+        a = ipaddress.ip_address(ip)
+        nets.add(str(ipaddress.ip_network("%s/24" % ip, strict=False)) if a.version == 4 else str(ipaddress.ip_network("%s/64" % ip, strict=False)))
+    print("\n--- Ket luan ---")
+    print("Tong %d dong log tu %d IP khac nhau." % (total, len(rows)))
+    print("Sau khi loc: %d IP duoc tinh, gop theo mang (IPv4 /24, IPv6 /64) con %d mang." % (len(counted_ips), len(nets)))
+    kinds = Counter(d["kind"] for d in rows.values())
+    if kinds.get("cdn"):
+        print("! Co %d IP cua CDN: Xray dang thay IP cua Cloudflare/CloudFront thay vi IP that cua khach tren cong vao nay." % kinds["cdn"])
+    if kinds.get("infra"):
+        print("! Co %d IP la node Neko: khach dang kiem tra server qua tunnel cua chinh server khac (da duoc loai)." % kinds["infra"])
+    if any(d["kind"] == "ok" and d["real"] == 0 for d in rows.values()):
+        print("! Co IP chi kiem tra mang: day chinh la luot Real Delay/HTTP check, da khong bi tinh nua.")
+
+
+def main():
+    if "--diag" in sys.argv:
+        i = sys.argv.index("--diag")
+        try:
+            sec = int(sys.argv[i + 1])
+        except (IndexError, ValueError):
+            sec = 90
+        return diag(max(10, min(sec, 900)))
+    if not PANEL_URL or not TOKEN:
+        sys.exit("Thieu PANEL_URL hoac AGENT_TOKEN")
+    log("Neko Agent v%s chay, node=%s, panel=%s%s" % (VERSION, NODE, PANEL_URL, " (DRY)" if DRY else ""))
+    log("inbound quan ly:", ", ".join("%s(flow=%s)" % (t, v["flow"] or "-") for t, v in (inbounds() or {}).items()) or "KHONG CO")
+    once = "--once" in sys.argv
+    while True:
+        try:
+            cycle()
+        except Exception as e:
+            log("loi bat ngo:", repr(e))
+        if once:
+            return
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()
+NEKO_AGENT_PY_EOF
+}
+
+# Đọc/sửa cấu hình Xray cho panel (API, thống kê, access log, trustedXForwardedFor).
+# run_patch inspect|apply <cấu hình> <thư mục log> <cổng API muốn dùng> [nhãn sao lưu]
+# In ra từng dòng: <loại>TAB<nội dung>TAB<gợi ý>
+run_patch() {
+python3 -I - "$@" <<'NEKO_PATCH_PY'
+import glob, json, os, re, shutil, sys, time
+
+mode, path, logdir, want_port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+bak_tag = sys.argv[5] if len(sys.argv) > 5 and re.fullmatch(r"[a-z-]{1,20}", sys.argv[5]) else "neko"
+HDRS = ["X-Real-IP", "CF-Connecting-IP", "X-Forwarded-For"]
+NETS = ("ws", "xhttp", "httpupgrade", "splithttp")
+MANAGED = re.compile(r"^[0-9a-f]{8}@neko$")
+
+
+def out(kind, text, hint=""):
+    print("%s\t%s\t%s" % (kind, text, hint))
+
+
+def var(k, v):
+    out("var", k, v)
+
+
+try:
+    raw = open(path, encoding="utf-8").read()
+    c = json.loads(raw) if raw.strip() else {}
+    if not isinstance(c, dict):
+        raise ValueError("tệp không phải một đối tượng JSON")
+except Exception as e:
+    out("err", "Không đọc được cấu hình Xray %s: %s" % (path, e),
+        "Sửa lỗi cú pháp JSON (hoặc khôi phục từ bản sao lưu) rồi chạy lại.")
+    sys.exit(2)
+
+before = json.dumps(c, sort_keys=True)
+changes = []
+
+# --- access log: agent đọc log này để biết IP khách và kích hoạt UUID ---
+lg = c.get("log") if isinstance(c.get("log"), dict) else {}
+acc = str(lg.get("access") or "")
+if acc.lower() in ("", "none"):
+    lg["access"] = os.path.join(logdir, "access.log")
+    changes.append("Bật access log (agent cần đọc để biết IP khách và kích hoạt UUID)")
+c["log"] = lg
+var("ACCESS_LOG", lg["access"])
+
+# --- thống kê lưu lượng ---
+if not isinstance(c.get("stats"), dict):
+    c["stats"] = {}
+    changes.append("Bật thống kê lưu lượng (stats)")
+
+pol = c.get("policy") if isinstance(c.get("policy"), dict) else {}
+levels = pol.get("levels") if isinstance(pol.get("levels"), dict) else {}
+lv0 = levels.get("0") if isinstance(levels.get("0"), dict) else {}
+if not (lv0.get("statsUserUplink") and lv0.get("statsUserDownlink")):
+    lv0["statsUserUplink"] = True
+    lv0["statsUserDownlink"] = True
+    changes.append("Bật thống kê lưu lượng theo từng UUID (policy)")
+levels["0"] = lv0
+pol["levels"] = levels
+system = pol.get("system") if isinstance(pol.get("system"), dict) else {}
+if not (system.get("statsInboundUplink") and system.get("statsInboundDownlink")):
+    system["statsInboundUplink"] = True
+    system["statsInboundDownlink"] = True
+    changes.append("Bật thống kê lưu lượng theo từng cổng/inbound (policy.system) cho bảng thống kê cấu hình trên panel")
+pol["system"] = system
+c["policy"] = pol
+
+# --- API (agent dùng API này để thêm/gỡ UUID và đọc lưu lượng) ---
+api = c.get("api") if isinstance(c.get("api"), dict) else None
+tag = (api or {}).get("tag") or "api"
+svcs = list((api or {}).get("services") or [])
+need = [s for s in ("HandlerService", "StatsService") if s not in svcs]
+if api is None or need or not api.get("tag"):
+    c["api"] = dict(api or {}, tag=tag, services=svcs + need)
+    changes.append("Bật API Xray (HandlerService, StatsService)")
+
+ibs = c.get("inbounds") if isinstance(c.get("inbounds"), list) else []
+c["inbounds"] = ibs
+api_ib = next((i for i in ibs if isinstance(i, dict) and i.get("tag") == tag), None)
+if api_ib is None:
+    used = set()
+    for i in ibs:
+        if isinstance(i, dict) and str(i.get("port", "")).isdigit():
+            used.add(int(i["port"]))
+    port = want_port
+    while port in used:
+        port += 1
+    api_ib = {"tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
+              "settings": {"address": "127.0.0.1"}}
+    ibs.append(api_ib)
+    changes.append("Thêm cổng API nội bộ 127.0.0.1:%d (không mở ra Internet)" % port)
+    host = "127.0.0.1"
+else:
+    port = api_ib.get("port")
+    host = str(api_ib.get("listen") or "127.0.0.1")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        out("warn", "Cổng API Xray đang nghe ở địa chỉ %s: ai cũng có thể gọi API (thêm/xóa UUID) nếu cổng này mở ra ngoài." % host,
+            "Đổi \"listen\" của inbound \"%s\" thành \"127.0.0.1\" trong cấu hình Xray, rồi chạy lại script." % tag)
+        host = "127.0.0.1"
+    if str(host) == "localhost":
+        host = "127.0.0.1"
+var("API_SERVER", "%s:%s" % (host, port))
+
+rt = c.get("routing") if isinstance(c.get("routing"), dict) else {}
+rules = rt.get("rules") if isinstance(rt.get("rules"), list) else []
+if not any(isinstance(r, dict) and r.get("outboundTag") == tag and r.get("inboundTag") == [tag] for r in rules):
+    rules.insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": tag})
+    changes.append("Thêm luật routing cho cổng API")
+rt["rules"] = rules
+c["routing"] = rt
+
+
+def is_local(listen):
+    s = str(listen or "").strip()
+    return s in ("localhost", "::1") or s.startswith("127.") or s.startswith("/") or s.startswith("@")
+
+
+# --- trustedXForwardedFor: lấy IP thật của khách từ nginx/CDN đứng trước Xray ---
+fixed, rows, tags, managed_in = [], [], [], {}
+for i in ibs:
+    if not isinstance(i, dict) or i.get("protocol") != "vless":
+        continue
+    t = str(i.get("tag") or "(không có tag)")
+    tags.append(t)
+    ss = i.get("streamSettings") if isinstance(i.get("streamSettings"), dict) else {}
+    net = ss.get("network") or "tcp"
+    listen = i.get("listen") or "0.0.0.0"
+    clients = (i.get("settings") or {}).get("clients") or []
+    nm = sum(1 for x in clients if isinstance(x, dict) and MANAGED.match(str(x.get("email") or "")))
+    if nm:
+        managed_in[t] = nm
+    state = ""
+    if is_local(listen) and net in NETS:
+        so = ss.get("sockopt") if isinstance(ss.get("sockopt"), dict) else {}
+        cur = so.get("trustedXForwardedFor")
+        cur = list(cur) if isinstance(cur, list) else []
+        miss = [h for h in HDRS if h not in cur]
+        if miss:
+            so["trustedXForwardedFor"] = cur + miss
+            ss["sockopt"] = so
+            i["streamSettings"] = ss
+            fixed.append(t)
+            state = "sẽ thêm trustedXForwardedFor"
+        else:
+            state = "đã có trustedXForwardedFor"
+    else:
+        state = "nghe trực tiếp, thấy IP thật"
+    rows.append("  %-18s %-22s %-11s %2d client  (%s)" % (t, "%s:%s" % (listen, i.get("port")), net, len(clients), state))
+if fixed:
+    changes.append("Thêm trustedXForwardedFor cho: %s (inbound đứng sau nginx/CDN)" % ", ".join(fixed))
+
+for r in rows:
+    out("row", r)
+var("VLESS_COUNT", str(len(tags)))
+var("VLESS_TAGS", ",".join(tags))
+var("MANAGED_N", str(sum(managed_in.values())))
+if managed_in:
+    out("warn", "Có client mang email dạng xxxxxxxx@neko (%s): agent sẽ QUẢN LÝ các client này, UUID nào không có trong panel sẽ bị gỡ khỏi node." %
+        ", ".join("%s=%d" % kv for kv in managed_in.items()),
+        "Nếu đó là UUID đang dùng thật, hãy tạo đúng các UUID đó trong panel trước, hoặc đổi email của chúng sang dạng khác.")
+
+after = json.dumps(c, sort_keys=True)
+changed = before != after
+for ch in changes:
+    out("chg", ch)
+var("CHANGED", "1" if changed else "0")
+
+if mode == "apply" and changed:
+    bak = path + ".bak-" + bak_tag + "-" + time.strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(path, bak)
+    if bak_tag != "neko":   # bản sao lưu của tự chữa: chỉ giữ 5 bản mới nhất
+        for old in sorted(glob.glob(path + ".bak-" + bak_tag + "-*"))[:-5]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    var("BACKUP", bak)
+    tmp = path + ".neko-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(c, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    st = os.stat(path)
+    shutil.copymode(path, tmp)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+NEKO_PATCH_PY
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+port_open() { (exec 4<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
+sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+svc_has() { systemctl cat "$1.service" >/dev/null 2>&1; }
+env_get() { [ -f "$AGENT_ENV" ] && grep -E "^$1=" "$AGENT_ENV" 2>/dev/null | head -1 | cut -d= -f2-; return 0; }
+valid_node() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; }
+valid_token() { [[ $1 =~ ^[A-Za-z0-9._~+/=:-]{6,256}$ ]]; }
+
+xray_bin() {
+  local b; b=$(command -v xray 2>/dev/null || true)
+  [ -n "$b" ] || for b in /usr/local/bin/xray /usr/bin/xray /usr/local/sbin/xray; do [ -x "$b" ] && break; b=""; done
+  printf '%s' "$b"
+}
+# đường dẫn cấu hình Xray thật (lấy từ dịch vụ systemd nếu có -c/-config)
+xray_conf_path() {
+  local ex p
+  ex=$(systemctl cat "$XRAY_SERVICE.service" 2>/dev/null | grep -E '^ExecStart=' | head -1 || true)
+  p=$(printf '%s' "$ex" | sed -nE 's/.*[[:space:]]-(c|config)[ =]+([^[:space:]]+).*/\2/p' | head -1)
+  printf '%s' "${p:-$CONF}"
+}
+xray_conf_is_dir() { [[ $(systemctl cat "$XRAY_SERVICE.service" 2>/dev/null | grep -E '^ExecStart=' | head -1 || true) == *[[:space:]]-confdir* ]]; }
+xray_user() {
+  local u
+  u=$(systemctl show "$XRAY_SERVICE" -p User --value 2>/dev/null | tr -d ' \r\n' || true)
+  [ -n "$u" ] || u=$(systemctl cat "$XRAY_SERVICE.service" 2>/dev/null | sed -n 's/^User=\(.*\)$/\1/p' | head -1 | tr -d ' \r\n' || true)
+  printf '%s' "$u"
+}
+fix_log_owner() {
+  local u grp
+  mkdir -p "$XLOG_DIR"
+  u=$(xray_user)
+  if [ -n "$u" ] && [ "$u" != root ] && id "$u" >/dev/null 2>&1; then
+    grp=$(id -gn "$u" 2>/dev/null || true)
+    chown -R "$u:${grp:-$u}" "$XLOG_DIR" 2>/dev/null || true
+  fi
+  return 0
+}
+xray_test_file() {   # xray_test_file <cấu hình> : 0 nếu hợp lệ; XRAY_TEST_OUT giữ thông báo
+  local b out rc; b=$(xray_bin)
+  [ -n "$b" ] || { XRAY_TEST_OUT="không tìm thấy xray"; return 1; }
+  out=$("$b" run -test -config "$1" 2>&1); rc=$?
+  if [ $rc -ne 0 ] && grep -qiE 'unknown (command|flag)|flag provided but not defined' <<< "$out"; then
+    out=$("$b" -test -config "$1" 2>&1); rc=$?
+  fi
+  XRAY_TEST_OUT=$out
+  return $rc
+}
+# cổng API: giữ cổng đang dùng (agent đã biết), không thì 10085 (hoặc cổng trống kế tiếp)
+api_port_pick() {
+  local p="" s
+  s=$(env_get XRAY_SERVER); [ -z "$s" ] || p=${s##*:}
+  if [ -z "$p" ] && [ -f "$CONF" ]; then
+    p=$(python3 -I -c 'import json,sys
+try:
+    c=json.load(open(sys.argv[1]))
+    t=(c.get("api") or {}).get("tag") or "api"
+    print(next((str(i.get("port")) for i in c.get("inbounds",[]) if isinstance(i,dict) and i.get("tag")==t), ""))
+except Exception:
+    print("")' "$CONF" 2>/dev/null || true)
+  fi
+  [[ $p =~ ^[0-9]+$ ]] || p=$API_PORT_DEF
+  printf '%s' "$p"
+}
+# phân tích kết quả run_patch
+PATCH_CHANGES=(); PATCH_ERR=""; PATCH_HINT=""; PATCH_CHANGED=0; PATCH_API=""; PATCH_BACKUP=""; PATCH_ROWS=(); PATCH_WARNS=()
+PATCH_VLESS=0; PATCH_MANAGED=0; PATCH_ACCESS=""
+parse_patch() {
+  local kind text hint
+  PATCH_CHANGES=(); PATCH_ERR=""; PATCH_HINT=""; PATCH_CHANGED=0; PATCH_API=""; PATCH_BACKUP=""; PATCH_ROWS=(); PATCH_WARNS=()
+  PATCH_VLESS=0; PATCH_MANAGED=0; PATCH_ACCESS=""
+  while IFS=$'\t' read -r kind text hint; do
+    case "$kind" in
+      row)  PATCH_ROWS+=("$text") ;;
+      chg)  PATCH_CHANGES+=("$text") ;;
+      warn) PATCH_WARNS+=("$text${hint:+  →  $hint}") ;;
+      err)  PATCH_ERR=$text; PATCH_HINT=$hint ;;
+      var)  case "$text" in
+              API_SERVER)  PATCH_API=$hint ;;
+              ACCESS_LOG)  PATCH_ACCESS=$hint ;;
+              CHANGED)     PATCH_CHANGED=$hint ;;
+              BACKUP)      PATCH_BACKUP=$hint ;;
+              VLESS_COUNT) PATCH_VLESS=$hint ;;
+              MANAGED_N)   PATCH_MANAGED=$hint ;;
+            esac ;;
+    esac
+  done
+  return 0
+}
+
+# ------------------------------------------------------------------ giao diện của phần panel
+J_WARNS=(); J_FAILS=(); J_N=0; J_TOTAL=10
+j_step() { J_N=$((J_N + 1)); printf '\n%s[%d/%d] %s%s\n' "$C_C$C_B" "$J_N" "$J_TOTAL" "$1" "$C_0"; }
+j_ok()   { printf '  %s✔%s %s\n' "$C_G" "$C_0" "$*"; }
+j_info() { printf '    %s\n' "$*"; }
+j_warn() { printf '  %s⚠%s %s\n' "$C_Y" "$C_0" "$1"; J_WARNS+=("$1${2:+  →  $2}"); [ -z "${2:-}" ] || printf '    %s→ %s%s\n' "$C_D" "$2" "$C_0"; }
+j_fail() { printf '  %s✘%s %s\n' "$C_R" "$C_0" "$1"; J_FAILS+=("$1${2:+  →  $2}"); [ -z "${2:-}" ] || printf '    %s→ %s%s\n' "$C_D" "$2" "$C_0"; }
+j_die()  { j_fail "$1" "${2:-}"; printf '\n%sĐã dừng. %s%s\n' "$C_R" "${3:-Chưa có thay đổi nào ngoài các bước đã báo ở trên.}" "$C_0"; exit 1; }
+J_YES=0
+j_init_input() {
+  if [ -n "${NEKO_TTY:-}" ]; then { exec 3<"$NEKO_TTY"; } 2>/dev/null && return 0; fi
+  if [ -t 0 ]; then exec 3<&0; return 0; fi
+  { exec 3</dev/tty; } 2>/dev/null && return 0
+  exec 3</dev/null; return 0
+}
+j_yesno() {   # j_yesno "câu hỏi" y|n
+  local q=$1 def=${2:-y} a="" h="[Y/n]"
+  [ "$def" = n ] && h="[y/N]"
+  if [ "$J_YES" = 1 ]; then
+    if [ "$def" = y ]; then printf '  %s %s→ tự chọn: có%s\n' "$q" "$C_D" "$C_0"; return 0; fi
+    printf '  %s %s→ tự chọn: không%s\n' "$q" "$C_D" "$C_0"; return 1
+  fi
+  printf '  %s %s: ' "$q" "$h"
+  IFS= read -r -u 3 a || a=""
+  a=$(printf '%s' "$a" | tr 'A-Z' 'a-z'); [ -n "$a" ] || a=$def
+  case "$a" in y|yes|c|co|có) return 0 ;; *) return 1 ;; esac
+}
+j_ask() {   # j_ask BIEN "câu hỏi" "mặc định"
+  local __v=$1 __q=$2 __d=${3-} __a=""
+  if [ "$J_YES" = 1 ]; then printf -v "$__v" '%s' "$__d"; return 0; fi
+  if [ -n "$__d" ]; then printf '  %s %s[%s]%s: ' "$__q" "$C_D" "$__d" "$C_0"; else printf '  %s: ' "$__q"; fi
+  IFS= read -r -u 3 __a || __a=""
+  [ -n "$__a" ] || __a=$__d
+  printf -v "$__v" '%s' "$(trim "$__a")"
+}
+j_secret() {   # j_secret BIEN "câu hỏi"  (không hiện ký tự)
+  local __v=$1 __q=$2 __a=""
+  printf '  %s: ' "$__q"
+  IFS= read -r -s -u 3 __a || __a=""
+  printf '\n'
+  printf -v "$__v" '%s' "$__a"
+}
+
+public_ip() {
+  local ip u
+  for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    ip=$(curl -4fsS -m 6 "$u" 2>/dev/null | tr -d ' \r\n' || true)
+    is_ipv4 "${ip:-x}" && { printf '%s' "$ip"; return 0; }
+  done
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true)
+  [ -z "$ip" ] || printf '%s' "$ip"
+  return 0
+}
+
+# Danh sách cấu hình gửi lên panel: tag<TAB>tên<TAB>link (UUID trong link thay bằng {uuid})
+join_configs_json() {
+  local conf=$1 tsv=""
+  if [ -s "$LINKS_TSV" ]; then tsv=$LINKS_TSV
+  elif [ -f "$SAVED" ] && [ -f "$ENVF" ] && [ -f "$CONF" ] && [ "$conf" = "$CONF" ]; then
+    ( set +eE; trap - ERR; load_config "$SAVED"; compute_routes; stage_links ) >/dev/null 2>&1 || true
+    [ -s "$LINKS_TSV" ] && tsv=$LINKS_TSV
+  fi
+  python3 -I - "$conf" "$tsv" <<'PY'
+import json, re, sys
+conf, tsv = sys.argv[1], sys.argv[2]
+tags = []
+try:
+    c = json.load(open(conf, encoding="utf-8"))
+    for i in c.get("inbounds", []):
+        if isinstance(i, dict) and i.get("protocol") == "vless" and i.get("tag") and i.get("tag") != "api":
+            tags.append(str(i["tag"])[:40])
+except Exception:
+    pass
+by = {}
+if tsv:
+    for line in open(tsv, encoding="utf-8", errors="ignore"):
+        p = line.rstrip("\n").split("\t")
+        if len(p) != 3 or p[0] not in tags or not p[2].startswith("vless://"):
+            continue
+        link = re.sub(r"^vless://[0-9a-fA-F-]{36}@", "vless://{uuid}@", p[2])
+        by.setdefault(p[0], []).append({"name": p[1][:80], "link": link[:2000]})
+def short(n):
+    # panel giới hạn tên 40 ký tự: bỏ chữ lặp lại ở mọi cấu hình trước khi cắt
+    n = re.sub(r"^VLESS ", "", n)
+    n = re.sub(r" ENCRYPTION\b", "", n)
+    n = n.replace("CLOUDFLARE PROXY", "CF PROXY")
+    return n[:40].rstrip()
+out = []
+for t in tags:
+    ls = by.get(t, [])
+    names = list(dict.fromkeys(x["name"] for x in ls))
+    nm = short(names[0]) if names else ""
+    if len(names) > 1:
+        both = short(names[0]) + " + " + short(names[1])
+        nm = both if len(both) <= 40 else (nm[:34].rstrip() + " (+%d)" % (len(names) - 1))
+    out.append({"tag": t, "name": nm, "links": ls[:4]})
+print(json.dumps(out, ensure_ascii=False))
+PY
+}
+
+# Gọi panel để đăng ký node bằng mật khẩu. In ra token (chỉ để ghi vào tệp, không hiển thị).
+# Mã thoát: 0 = được, 2 = sai mật khẩu, 3 = panel chưa bật/hết hạn, 4 = tên trùng VPS khác, 5 = thử quá nhiều,
+#           6 = panel cũ (chưa có tính năng), 7 = lỗi mạng/khác (thông báo ở stderr)
+join_enroll() {   # join_enroll <panel> <node> <ip> <configs.json-file> ; mật khẩu qua biến NEKO_PW
+  python3 -I - "$1" "$2" "$3" "$4" "$VERSION" <<'PY'
+import json, os, sys, urllib.request, urllib.error
+panel, node, ip, cfgf, ver = sys.argv[1:6]
+try:
+    cfgs = json.load(open(cfgf, encoding="utf-8"))
+except Exception:
+    cfgs = []
+body = json.dumps({"password": os.environ.get("NEKO_PW", ""), "node": node, "ip": ip, "configs": cfgs,
+                   "setup_ver": ver}).encode()
+req = urllib.request.Request(panel.rstrip("/") + "/api/enroll", data=body, method="POST",
+                             headers={"Content-Type": "application/json", "User-Agent": "neko-setup/" + ver})
+try:
+    with urllib.request.urlopen(req, timeout=25) as r:
+        d = json.loads(r.read().decode())
+    tok = d.get("token") or ""
+    if not tok:
+        sys.stderr.write("panel không trả về token\n"); sys.exit(7)
+    print(tok)
+    sys.exit(0)
+except urllib.error.HTTPError as e:
+    try:
+        msg = json.loads(e.read().decode()).get("detail") or ""
+    except Exception:
+        msg = ""
+    sys.stderr.write("%s\n" % (msg or ("HTTP %d" % e.code)))
+    sys.exit({401: 2, 403: 3, 409: 4, 429: 5, 404: 6, 405: 6}.get(e.code, 7))
+except Exception as e:
+    sys.stderr.write("không gọi được panel: %s\n" % e)
+    sys.exit(7)
+PY
+}
+
+agent_write_env() {   # agent_write_env <panel> <token> <node> <xray_bin> <conf> <api> <access_log>
+  local tmp um
+  um=$(umask); umask 077
+  tmp=$(mktemp)
+  {
+    printf 'PANEL_URL=%s\n' "$1"
+    printf 'AGENT_TOKEN=%s\n' "$2"
+    printf 'NODE_NAME=%s\n' "$3"
+    [ "$4" = /usr/local/bin/xray ] || printf 'XRAY_BIN=%s\n' "$4"
+    [ "$5" = /usr/local/etc/xray/config.json ] || printf 'XRAY_CONFIG=%s\n' "$5"
+    [ "$6" = 127.0.0.1:10085 ] || printf 'XRAY_SERVER=%s\n' "$6"
+    [ "$7" = /var/log/xray/access.log ] || printf 'ACCESS_LOG=%s\n' "$7"
+    [ "$HEAL_STATE" = /var/lib/neko-agent/heal.json ] || printf 'HEAL_STATE=%s\n' "$HEAL_STATE"
+    if [ -f "$AGENT_ENV" ]; then
+      grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$AGENT_ENV" | grep -vE '^(PANEL_URL|AGENT_TOKEN|NODE_NAME|XRAY_BIN|XRAY_CONFIG|XRAY_SERVER|ACCESS_LOG|CDN_CACHE|HEAL_STATE)=' || true
+    fi
+  } > "$tmp"
+  if [ -f "$AGENT_ENV" ] && ! cmp -s "$AGENT_ENV" "$tmp"; then cp -p "$AGENT_ENV" "$AGENT_ENV.bak-$STAMP"; fi
+  install -m 600 "$tmp" "$AGENT_ENV"; rm -f "$tmp"; umask "$um"
+}
+
+agent_install_files() {   # ghi agent.py, dịch vụ systemd, logrotate
+  local tmpa py
+  tmpa=$(mktemp)
+  emit_agent_py > "$tmpa"
+  [ "$(sha_of "$tmpa")" = "$AGENT_SHA256" ] || { rm -f "$tmpa"; return 1; }
+  mkdir -p "$AGENT_DIR" "$AGENT_STATE" "$XLOG_DIR" "$UNIT_DIR"
+  if [ -f "$AGENT_PY" ] && [ "$(sha_of "$AGENT_PY")" != "$AGENT_SHA256" ]; then cp -p "$AGENT_PY" "$AGENT_PY.bak-$STAMP"; fi
+  install -m 755 "$tmpa" "$AGENT_PY"; rm -f "$tmpa"
+  py=$(command -v python3)
+  cat > "$UNIT_DIR/neko-agent.service" <<EOF
+[Unit]
+Description=Neko Agent (dong bo UUID voi Neko Panel)
+After=network-online.target $XRAY_SERVICE.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=$AGENT_ENV
+ExecStart=$py $AGENT_PY
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$UNIT_DIR/neko-agent.service"
+  xray_logrotate
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  return 0
+}
+xray_logrotate() {
+  local other
+  other=$(grep -rlE "$XLOG_DIR/(\*|access)" /etc/logrotate.d 2>/dev/null | grep -v 'xray-neko$' | head -1 || true)
+  [ -z "$other" ] || return 0
+  mkdir -p /etc/logrotate.d
+  cat > /etc/logrotate.d/xray-neko <<EOF
+$XLOG_DIR/*.log {
+    daily
+    rotate 3
+    maxsize 200M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF
+  chmod 644 /etc/logrotate.d/xray-neko
+}
+agent_once() {   # chạy agent 1 lần với tệp cấu hình, in log của lần chạy
+  ( while IFS= read -r line; do case "$line" in [A-Za-z_]*=*) export "${line%%=*}=${line#*=}" ;; esac; done < "$AGENT_ENV"
+    cd / && timeout 150 python3 -I "$AGENT_PY" --once 2>&1 ) || true
+}
+
+# ------------------------------------------------------------------ đưa VPS lên Neko Panel
+do_join() {
+  J_WARNS=(); J_FAILS=(); J_N=0
+  j_init_input
+  local xb conf panel code cur_node cur_tok installed node pub choice n tok rc msg cfgf
+  printf '\n%s=== Đưa VPS lên Neko Panel (neko-setup v%s, agent v%s) ===%s\n' "$C_B" "$VERSION" "$AGENT_VERSION" "$C_0"
+
+  j_step "Kiểm tra hệ thống"
+  [ "$(id -u)" = 0 ] || j_die "Cần chạy bằng root." "Gõ: sudo -i  rồi chạy lại."
+  { have systemctl && [ -d /run/systemd/system ]; } || [ -n "${NEKO_TEST:-}" ] || j_die "Máy này không chạy systemd."
+  for n in curl grep sed awk sha256sum python3; do have "$n" || j_die "Thiếu lệnh '$n'." "Cài bằng: apt-get install -y curl python3"; done
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' || j_die "python3 quá cũ (cần 3.6 trở lên)."
+  j_ok "Hệ thống sẵn sàng ($(. /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-Linux}"))"
+
+  j_step "Xray và cấu hình VLESS"
+  xb=$(xray_bin)
+  if [ -z "$xb" ] || [ ! -f "$(xray_conf_path)" ]; then
+    j_warn "VPS này chưa có Xray hoặc chưa có cấu hình VLESS."
+    if [ -t 1 ] && j_yesno "Cài 7 cấu hình VLESS bằng neko-setup ngay bây giờ (cần Origin Certificate nếu dùng Cloudflare/CloudFront)?" y; then
+      NEKO_JOINING=1 bash "$(self_path)" </dev/tty || j_die "Cài cấu hình VLESS chưa xong." "Chạy lại: nekomenu > 9, rồi nekomenu > 11."
+      xb=$(xray_bin)
+    fi
+    [ -n "$xb" ] && [ -f "$(xray_conf_path)" ] || j_die "Cần Xray có cấu hình VLESS trước khi đưa lên panel." "Chạy: sudo bash neko-setup.sh (cài cấu hình), rồi chạy lại mục này."
+  fi
+  xray_conf_is_dir && j_die "Xray đang dùng nhiều tệp cấu hình (-confdir), chưa hỗ trợ." "Gộp thành một tệp config.json rồi chạy lại."
+  svc_has "$XRAY_SERVICE" || [ -n "${NEKO_TEST:-}" ] || j_die "Không thấy dịch vụ systemd '$XRAY_SERVICE'." "Xray chạy dưới tên khác thì chạy lại với XRAY_SERVICE=tên."
+  conf=$(xray_conf_path)
+  j_ok "Xray: $("$xb" version 2>/dev/null | head -1 | awk '{print $1" "$2}')  cấu hình: $conf"
+  parse_patch < <(run_patch inspect "$conf" "$XLOG_DIR" "$(api_port_pick)" 2>&1)
+  [ -z "$PATCH_ERR" ] || j_die "$PATCH_ERR" "$PATCH_HINT"
+  printf '%s\n' "${PATCH_ROWS[@]}" | sed 's/^/  /'
+  [ "${PATCH_VLESS:-0}" != 0 ] || j_die "Xray chưa có inbound VLESS nào." "Cài cấu hình bằng nekomenu > 9 rồi chạy lại."
+  j_ok "Có $PATCH_VLESS cấu hình VLESS"
+  local w; for w in "${PATCH_WARNS[@]}"; do j_warn "$w"; done
+  if [ "$PATCH_CHANGED" = 1 ]; then
+    j_info "Sẽ tự bổ sung cho cấu hình Xray (có sao lưu, kiểm tra trước khi áp dụng):"
+    for w in "${PATCH_CHANGES[@]}"; do j_info "• $w"; done
+  else
+    j_ok "Cấu hình Xray đã đủ cho agent: API, thống kê, access log"
+  fi
+
+  j_step "Kết nối tới panel"
+  panel=${PANEL_URL:-$(env_get PANEL_URL)}; panel=${panel:-$PANEL_DEFAULT}; panel=${panel%/}
+  code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$panel/" 2>/dev/null || true)
+  if [ -z "$code" ] || [ "$code" = 000 ]; then
+    j_die "VPS này không gọi được $panel" "Kiểm tra DNS, tường lửa chặn cổng 443 đi ra, đồng hồ hệ thống (date)."
+  fi
+  j_ok "Gọi được $panel (HTTP $code)"
+
+  j_step "Tên VPS trên panel"
+  cur_node=$(env_get NODE_NAME); cur_tok=$(env_get AGENT_TOKEN)
+  installed=0; [ -f "$AGENT_PY" ] && [ -f "$AGENT_ENV" ] && installed=1
+  [ "$installed" = 1 ] || cur_node=""
+  pub=$(public_ip)
+  if [ -n "${NEKO_NODE:-}" ]; then
+    if [ "$NEKO_NODE" = auto ]; then node=$pub; else node=$NEKO_NODE; fi
+  elif [ "$J_YES" = 1 ]; then node=${cur_node:-$pub}
+  else
+    printf '  Tên dùng để nhận diện VPS (không dấu, không cách; ví dụ vn3, sg2, jp1). Phải khác các VPS đang có.\n'
+    choice=1; [ -n "$pub" ] || choice=2
+    if [ -n "$cur_node" ]; then printf '    [0] Giữ tên hiện tại: %s\n' "$cur_node"; choice=0; fi
+    if [ -n "$pub" ]; then printf '    [1] Lấy IP của VPS làm tên: %s\n' "$pub"; fi
+    printf '    [2] Nhập tên khác\n'
+    j_ask n "Chọn" "$choice"
+    case "$n" in
+      0) node=$cur_node ;;
+      1) node=$pub ;;
+      *) node=""; for n in 1 2 3 4 5; do j_ask node "Nhập tên VPS" ""; valid_node "$node" && break; printf '  %s✘ Chỉ dùng chữ, số, . _ - (tối đa 40 ký tự)%s\n' "$C_R" "$C_0"; node=""; done ;;
+    esac
+  fi
+  valid_node "${node:-}" || j_die "Tên VPS không hợp lệ: '${node:-}'" "Chỉ dùng chữ, số, . _ - và tối đa 40 ký tự."
+  j_ok "Tên VPS: $node"
+
+  j_step "Xác thực với panel"
+  cfgf=$(mktemp); NEKO_TMP+=("$cfgf")
+  join_configs_json "$conf" > "$cfgf" 2>/dev/null || echo '[]' > "$cfgf"
+  tok=""
+  if [ -n "${NEKO_TOKEN:-}" ]; then
+    tok=$NEKO_TOKEN; valid_token "$tok" || j_die "NEKO_TOKEN không hợp lệ."
+    j_ok "Dùng AGENT_TOKEN từ biến môi trường (cách cũ)"
+  else
+    if [ -n "$cur_tok" ] && [ "$node" = "$cur_node" ] && [ "$J_YES" = 1 ] && [ -z "${NEKO_PASSWORD:-}" ]; then
+      tok=$cur_tok; j_ok "VPS đã ở trên panel: dùng lại khoá đang lưu trên máy"
+    fi
+    n=0
+    while [ -z "$tok" ] && [ $n -lt 3 ]; do
+      n=$((n + 1))
+      if [ -n "${NEKO_PASSWORD:-}" ]; then NEKO_PW=$NEKO_PASSWORD
+      else
+        if [ "$n" = 1 ]; then
+          printf '  Mật khẩu thêm VPS: tạo trong Panel > "Thêm VPS mới". Gõ %stoken%s nếu muốn dùng AGENT_TOKEN cũ.\n' "$C_B" "$C_0"
+          [ -n "$cur_tok" ] && [ "$node" = "$cur_node" ] && printf '  VPS này đã ở trên panel: %snhấn Enter%s để giữ khoá đang lưu (không gửi lại tên cấu hình).\n' "$C_B" "$C_0"
+        fi
+        j_secret NEKO_PW "Mật khẩu thêm VPS (ký tự gõ vào không hiện)"
+        if [ -z "$NEKO_PW" ] && [ -n "$cur_tok" ] && [ "$node" = "$cur_node" ]; then
+          tok=$cur_tok; j_ok "Giữ khoá đang lưu trên máy"; break
+        fi
+      fi
+      if [ "$NEKO_PW" = token ]; then
+        j_secret tok "Dán AGENT_TOKEN"; valid_token "$tok" || { tok=""; printf '  %s✘ Token không hợp lệ%s\n' "$C_R" "$C_0"; }
+        continue
+      fi
+      [ -n "$NEKO_PW" ] || { printf '  %s✘ Chưa nhập mật khẩu%s\n' "$C_R" "$C_0"; continue; }
+      export NEKO_PW
+      rc=0; tok=$(join_enroll "$panel" "$node" "$pub" "$cfgf" 2>"$cfgf.err") || rc=$?
+      unset NEKO_PW
+      msg=$(head -c 200 "$cfgf.err" 2>/dev/null || true); rm -f "$cfgf.err"
+      case $rc in
+        0) j_ok "Panel đã nhận VPS $node và cấp khoá riêng cho VPS này (không hiển thị)" ;;
+        2) tok=""; printf '  %s✘ Sai mật khẩu%s\n' "$C_R" "$C_0" ;;
+        3) j_die "Panel chưa bật mật khẩu thêm VPS hoặc mật khẩu đã hết hạn." "Vào Panel > Thêm VPS mới > đặt mật khẩu, rồi chạy lại." ;;
+        4) j_die "${msg:-Tên $node đang được một VPS khác dùng.}" "Chạy lại và chọn tên khác (NEKO_NODE=tên)." ;;
+        5) j_die "${msg:-Thử sai quá nhiều lần.}" "Đợi 15 phút rồi thử lại." ;;
+        6) j_die "Panel chưa có tính năng mật khẩu thêm VPS (panel cũ hơn v13)." "Cập nhật panel lên v13, hoặc gõ 'token' ở bước mật khẩu để dùng AGENT_TOKEN." ;;
+        *) j_die "Không đăng ký được với panel: ${msg:-lỗi không rõ}" "Kiểm tra mạng của VPS và trạng thái panel." ;;
+      esac
+      [ -z "${NEKO_PASSWORD:-}" ] || [ -n "$tok" ] || j_die "NEKO_PASSWORD sai."
+    done
+  fi
+  [ -n "$tok" ] || j_die "Chưa xác thực được với panel."
+  if [ "${PATCH_MANAGED:-0}" != 0 ] && [ "$installed" = 0 ]; then
+    j_yesno "Xray đang có ${PATCH_MANAGED} client dạng xxxxxxxx@neko sẽ do agent quản lý (UUID không có trên panel sẽ bị gỡ). Tiếp tục?" n \
+      || j_die "Dừng theo yêu cầu." "Đổi email các client đó rồi chạy lại."
+  fi
+
+  j_step "Chuẩn bị Xray (API, thống kê, log)"
+  local need_restart=0 api
+  if [ "$PATCH_CHANGED" = 1 ]; then
+    parse_patch < <(run_patch apply "$conf" "$XLOG_DIR" "$(api_port_pick)" 2>&1)
+    [ -z "$PATCH_ERR" ] || j_die "$PATCH_ERR" "$PATCH_HINT"
+    [ -z "$PATCH_BACKUP" ] || j_ok "Đã sao lưu cấu hình cũ: $PATCH_BACKUP"
+    if xray_test_file "$conf"; then j_ok "Kiểm tra cấu hình mới: hợp lệ"
+    else
+      printf '%s\n' "$XRAY_TEST_OUT" | tail -5 | sed 's/^/      /'
+      [ -n "$PATCH_BACKUP" ] && cp -p "$PATCH_BACKUP" "$conf"
+      j_die "Xray báo cấu hình mới không hợp lệ." "Đã trả lại cấu hình cũ. Gửi các dòng lỗi phía trên cho người quản trị."
+    fi
+    need_restart=1
+  fi
+  api=${PATCH_API:-127.0.0.1:$API_PORT_DEF}
+  port_open "${api##*:}" || need_restart=1
+  fix_log_owner
+  if [ "$need_restart" = 1 ]; then
+    j_info "Khởi động lại Xray để bật API (kết nối đang chạy trên VPS này rớt vài giây)."
+    if j_yesno "Khởi động lại Xray bây giờ?" y; then
+      systemctl restart "$XRAY_SERVICE" >/dev/null 2>&1 || true
+      sleep 2
+      if [ "$(systemctl is-active "$XRAY_SERVICE" 2>/dev/null || true)" != active ]; then
+        journalctl -u "$XRAY_SERVICE" -n 8 --no-pager 2>/dev/null | cut -c1-200 | sed 's/^/      /' || true
+        if [ -n "$PATCH_BACKUP" ]; then cp -p "$PATCH_BACKUP" "$conf"; systemctl restart "$XRAY_SERVICE" >/dev/null 2>&1 || true; fi
+        j_die "Xray không khởi động lại được." "Đã trả lại cấu hình cũ. Xem log ở trên."
+      fi
+      j_ok "Đã khởi động lại Xray"
+    else
+      j_die "Chưa khởi động lại Xray nên API chưa bật." "Chạy lại mục này khi sẵn sàng." "Cấu hình đã được ghi sẵn."
+    fi
+  fi
+  for n in $(seq 1 15); do port_open "${api##*:}" && break; sleep 1; done
+  port_open "${api##*:}" && j_ok "API Xray đang mở tại $api" || j_die "API Xray không mở được ở $api." "Xem: journalctl -u $XRAY_SERVICE -n 30 --no-pager"
+  if "$xb" api statsquery --server="$api" >/dev/null 2>&1; then j_ok "API trả lời đúng (statsquery)"
+  else j_warn "API đã mở nhưng statsquery chưa trả lời." "Xem: $xb api statsquery --server=$api"; fi
+
+  j_step "Cài Neko Agent v$AGENT_VERSION"
+  agent_install_files || j_die "Tệp script bị hỏng (agent nhúng không đúng mã kiểm tra)." "Tải lại neko-setup.sh từ GitHub."
+  j_ok "Đã ghi $AGENT_PY và dịch vụ neko-agent"
+  agent_write_env "$panel" "$tok" "$node" "$xb" "$conf" "$api" "${PATCH_ACCESS:-$XLOG_DIR/access.log}"
+  tok=""
+  j_ok "Đã ghi $AGENT_ENV (quyền 600, chỉ root đọc được)"
+  local old_pub; old_pub=$(env_get NODE_PUBLIC_IPS)
+  if [ -n "$old_pub" ] && [ -n "$pub" ] && [[ ",$old_pub," != *",$pub,"* ]]; then
+    sed -i '/^NODE_PUBLIC_IPS=/d' "$AGENT_ENV"; j_ok "Đã xoá NODE_PUBLIC_IPS cũ không khớp IP VPS này"
+  fi
+
+  j_step "Đồng bộ lần đầu với panel"
+  local aout errl
+  aout=$(agent_once)
+  errl=$(printf '%s\n' "$aout" | grep -E 'panel tra ve loi|khong noi duoc panel' | head -1 || true)
+  if [ -n "$errl" ]; then
+    j_fail "Không đồng bộ được: $(printf '%s' "$errl" | cut -c1-120)" "Lỗi 401: khoá không đúng (chạy lại mục này). Lỗi 410: VPS đã bị xoá khỏi panel."
+  else
+    printf '%s\n' "$aout" | grep -E 'Neko Agent v|inbound quan ly' | cut -c1-200 | sed 's/^/      /' || true
+    j_ok "Panel đã nhận dữ liệu từ VPS $node"
+  fi
+  systemctl enable neko-agent >/dev/null 2>&1 || true
+  systemctl restart neko-agent >/dev/null 2>&1 || true
+  sleep 2
+  if [ "$(systemctl is-active neko-agent 2>/dev/null || true)" = active ]; then j_ok "neko-agent đang chạy và tự chạy cùng VPS"
+  else j_fail "neko-agent chưa chạy." "Xem: journalctl -u neko-agent -n 30 --no-pager"; fi
+
+  j_step "Agent tự chữa (giữ API Xray luôn bật)"
+  if j_yesno "Bật tự chữa: cấu hình Xray bị ghi đè mất API sẽ được sửa lại ngay?" y; then
+    heal_install "$conf" && j_ok "Đã bật tự chữa (kiểm tra mỗi phút và ngay khi cấu hình đổi)" || j_warn "Chưa bật được tự chữa." "Bật lại ở nekomenu > 12."
+  else j_info "Bỏ qua. Bật sau ở nekomenu > 12."; fi
+
+  j_step "Tối ưu mạng theo vị trí VPS"
+  if [ -f "$NET_CONF" ]; then j_ok "Đã tối ưu trước đó (hồ sơ $(net_get PROFILE)). Đổi ở nekomenu > 13."
+  elif j_yesno "Tự tối ưu mạng theo vị trí VPS (ưu tiên khách ở Việt Nam, giảm trễ khi chơi game)?" y; then
+    net_apply_auto quiet && j_ok "Đã áp dụng hồ sơ: $(net_profile_label "$(net_get PROFILE)")" || j_warn "Chưa tối ưu được mạng." "Thử lại ở nekomenu > 13."
+  else j_info "Bỏ qua. Tối ưu sau ở nekomenu > 13."; fi
+
+  printf '\n%s════════════════════════ KẾT QUẢ ════════════════════════%s\n' "$C_B" "$C_0"
+  printf '  VPS     : %s%s%s  ->  %s\n' "$C_B" "$node" "$C_0" "$panel"
+  printf '  Xray    : %s, %s cấu hình VLESS, API %s\n' "$("$xb" version 2>/dev/null | head -1 | awk '{print $2}')" "$PATCH_VLESS" "$api"
+  printf '  Agent   : v%s, %s\n' "$AGENT_VERSION" "$(systemctl is-active neko-agent 2>/dev/null || echo '?')"
+  printf '  Tự chữa : %s\n' "$(heal_state_text)"
+  if [ ${#J_FAILS[@]} -gt 0 ]; then printf '\n  %sCần xử lý:%s\n' "$C_R$C_B" "$C_0"; for w in "${J_FAILS[@]}"; do printf '   ✘ %s\n' "$w"; done; fi
+  if [ ${#J_WARNS[@]} -gt 0 ]; then printf '\n  %sLưu ý:%s\n' "$C_Y$C_B" "$C_0"; for w in "${J_WARNS[@]}"; do printf '   ⚠ %s\n' "$w"; done; fi
+  printf '\n  %sTiếp theo trên panel:%s VPS "%s" hiện trong 10-15 giây với tên cấu hình đã điền sẵn.\n' "$C_B" "$C_0" "$node"
+  printf '  Bấm vào VPS > "Phân loại cấu hình" > chọn VN / JP / Cả hai cho từng cấu hình > Lưu. Chưa phân loại thì VPS mới chưa phát cho ai.\n\n'
+  [ ${#J_FAILS[@]} -eq 0 ]
+}
+
+# kiểm tra nhanh tình trạng node với panel (không thay đổi gì)
+agent_status() {
+  local conf api xb ok_ver
+  section "Tình trạng Neko Agent và kết nối panel"
+  if [ ! -f "$AGENT_ENV" ]; then echo "  ${C_Y}VPS này chưa được đưa lên Neko Panel.${C_0} Chọn mục 11 để đưa lên."; return 0; fi
+  conf=$(xray_conf_path); xb=$(xray_bin)
+  echo "  VPS     : $(env_get NODE_NAME)  ->  $(env_get PANEL_URL)"
+  echo "  Agent   : $(menu_svc neko-agent)  (bản $(grep -m1 '^VERSION' "$AGENT_PY" 2>/dev/null | cut -d'"' -f2 || echo '?'))"
+  ok_ver=$(grep -m1 '^VERSION' "$AGENT_PY" 2>/dev/null | cut -d'"' -f2 || true)
+  [ "$ok_ver" = "$AGENT_VERSION" ] || echo "  ${C_Y}Agent chưa phải bản $AGENT_VERSION: chạy mục 11 để cập nhật.${C_0}"
+  parse_patch < <(run_patch inspect "$conf" "$XLOG_DIR" "$(api_port_pick)" 2>&1)
+  api=${PATCH_API:-127.0.0.1:$API_PORT_DEF}
+  if [ -n "$PATCH_ERR" ]; then echo "  ${C_R}✗${C_0} $PATCH_ERR"
+  elif [ "$PATCH_CHANGED" = 1 ]; then echo "  ${C_R}✗${C_0} Cấu hình Xray thiếu: $(IFS='; '; echo "${PATCH_CHANGES[*]}")"
+  else echo "  ${C_G}✔${C_0} Cấu hình Xray đủ cho agent"; fi
+  if port_open "${api##*:}" && [ -n "$xb" ] && "$xb" api statsquery --server="$api" >/dev/null 2>&1; then echo "  ${C_G}✔${C_0} API Xray $api trả lời"
+  else echo "  ${C_R}✗${C_0} API Xray $api không trả lời (panel sẽ báo 'Xray không phản hồi')"; fi
+  echo "  Tự chữa : $(heal_state_text)"
+  echo "  Nhật ký agent gần đây:"
+  journalctl -u neko-agent -n 6 --no-pager -o cat 2>/dev/null | cut -c1-150 | sed 's/^/    /' || true
+  return 0
+}
+
+agent_uninstall() {
+  [ -f "$UNIT_DIR/neko-agent.service" ] || [ -d "$AGENT_DIR" ] || { echo "  Không có Neko Agent trên máy này."; return 0; }
+  systemctl disable --now neko-agent >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/neko-agent.service"; systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -rf "$AGENT_DIR"
+  heal_uninstall quiet
+  rm -f "$AGENT_ENV" "$AGENT_ENV".bak-*
+  rm -rf "$AGENT_STATE"
+  echo "  ${C_G}✔${C_0} Đã gỡ Neko Agent và tự chữa. Xoá VPS khỏi panel bằng nút \"Xoá VPS\" trên panel."
+}
+
+# ------------------------------------------------------------------ AGENT TỰ CHỮA (neko-heal)
+heal_get() { [ -f "$HEAL_CONF" ] && grep -m1 "^$1=" "$HEAL_CONF" | cut -d= -f2- || true; }
+heal_log() { mkdir -p "$(dirname "$HEAL_LOG")"; printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$HEAL_LOG"
+  if [ "$(wc -l < "$HEAL_LOG" 2>/dev/null || echo 0)" -gt 1000 ]; then tail -n 500 "$HEAL_LOG" > "$HEAL_LOG.tmp" && mv -f "$HEAL_LOG.tmp" "$HEAL_LOG"; fi; }
+heal_install() {   # heal_install [đường dẫn cấu hình]
+  local conf=${1:-$(xray_conf_path)}
+  [ -f "$SHARE/neko-setup.sh" ] || install_self || return 1
+  mkdir -p "$(dirname "$HEAL_CONF")" "$AGENT_STATE" "$UNIT_DIR"
+  printf 'HEAL=1\nXCONF=%s\nMAX_RESTART=3\n' "$conf" > "$HEAL_CONF"
+  cat > "$UNIT_DIR/neko-heal.service" <<EOF
+[Unit]
+Description=Neko tu chua: giu API/thong ke cua Xray cho Neko Panel
+After=network-online.target $XRAY_SERVICE.service
+
+[Service]
+Type=oneshot
+Nice=5
+ExecStart=/bin/bash $SHARE/neko-setup.sh --heal --auto
+EOF
+  cat > "$UNIT_DIR/neko-heal.timer" <<EOF
+[Unit]
+Description=Neko tu chua: kiem tra moi phut
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+AccuracySec=10
+
+[Install]
+WantedBy=timers.target
+EOF
+  cat > "$UNIT_DIR/neko-heal.path" <<EOF
+[Unit]
+Description=Neko tu chua: theo doi cau hinh Xray
+
+[Path]
+PathChanged=$conf
+Unit=neko-heal.service
+
+[Install]
+WantedBy=paths.target
+EOF
+  chmod 644 "$UNIT_DIR"/neko-heal.service "$UNIT_DIR"/neko-heal.timer "$UNIT_DIR"/neko-heal.path
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now neko-heal.timer neko-heal.path >/dev/null 2>&1 || return 1
+  heal_log "bật tự chữa cho $conf"
+  return 0
+}
+heal_uninstall() {
+  systemctl disable --now neko-heal.timer neko-heal.path >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR"/neko-heal.service "$UNIT_DIR"/neko-heal.timer "$UNIT_DIR"/neko-heal.path
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  [ -f "$HEAL_CONF" ] && sed -i 's/^HEAL=.*/HEAL=0/' "$HEAL_CONF"
+  [ "${1:-}" = quiet ] || heal_log "tắt tự chữa"
+  return 0
+}
+heal_state_text() {
+  local on t
+  on=$(heal_get HEAL)
+  if [ "$on" != 1 ]; then printf 'đang tắt'; return 0; fi
+  t=$(systemctl is-active neko-heal.timer 2>/dev/null || true)
+  [ "$t" = active ] || { printf 'đã bật nhưng bộ hẹn giờ không chạy (%s)' "${t:-?}"; return 0; }
+  printf 'đang bật'
+  if [ -f "$HEAL_STATE" ]; then
+    python3 -I -c 'import json,sys,time
+d=json.load(open(sys.argv[1]))
+if d.get("last"): print(", lần chữa gần nhất %s (%s), %d lần trong 24 giờ" % (time.strftime("%H:%M %d/%m", time.localtime(d["last"])), d.get("why",""), d.get("n24",0)), end="")
+else: print(", chưa phải chữa lần nào", end="")' "$HEAL_STATE" 2>/dev/null || true
+  fi
+}
+heal_write_state() {   # heal_write_state <có hành động 0/1> <lý do> <ok 0/1>
+  mkdir -p "$AGENT_STATE"
+  python3 -I - "$HEAL_STATE" "$1" "$2" "$3" "$AGENT_STATE/heal-events" <<'PY'
+import json, os, sys, time
+path, acted, why, ok, ev = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4] == "1", sys.argv[5]
+now = int(time.time())
+try:
+    d = json.load(open(path))
+except Exception:
+    d = {}
+evs = []
+try:
+    evs = [int(x) for x in open(ev).read().split() if int(x) > now - 86400]
+except Exception:
+    pass
+if acted:
+    evs.append(now)
+    d["last"], d["why"] = now, why[:160]
+d.update({"on": 1, "n24": len(evs), "ok": ok, "checked": now})
+open(ev, "w").write(" ".join(map(str, evs)))
+tmp = path + ".tmp"
+json.dump(d, open(tmp, "w"))
+os.replace(tmp, path)
+PY
+}
+heal_restart_allowed() {   # tối đa MAX_RESTART lần khởi động lại Xray mỗi giờ
+  local f="$AGENT_STATE/heal-restarts" now max n
+  now=$(date +%s); max=$(heal_get MAX_RESTART); [[ $max =~ ^[0-9]+$ ]] || max=3
+  touch "$f"
+  n=$(awk -v t=$((now - 3600)) '$1>t' "$f" | wc -l)
+  [ "$n" -lt "$max" ] || return 1
+  awk -v t=$((now - 3600)) '$1>t' "$f" > "$f.tmp"; echo "$now" >> "$f.tmp"; mv -f "$f.tmp" "$f"
+  return 0
+}
+do_heal() {   # do_heal auto|now  (khoá tự chữa được nhả ngay khi xong)
+  local rc=0
+  heal_run "$@" || rc=$?
+  exec 9>&-
+  return $rc
+}
+heal_run() {
+  local mode=${1:-now} conf acted=0 why="" ok=1 need=0 api down_f n xb
+  [ "$(id -u)" = 0 ] || { echo "Cần quyền root"; return 1; }
+  if [ "$mode" = auto ] && [ "$(heal_get HEAL)" != 1 ]; then return 0; fi
+  mkdir -p "$AGENT_STATE"
+  exec 9>"$AGENT_STATE/heal.lock"
+  flock -n 9 || return 0
+  conf=$(heal_get XCONF); [ -n "$conf" ] || conf=$(xray_conf_path)
+  if [ ! -f "$conf" ]; then heal_log "không thấy cấu hình $conf"; return 0; fi
+  parse_patch < <(run_patch inspect "$conf" "$XLOG_DIR" "$(api_port_pick)" 2>&1)
+  if [ -n "$PATCH_ERR" ]; then
+    heal_log "bỏ qua: $PATCH_ERR"; heal_write_state 0 "" 0; [ "$mode" = auto ] || echo "  ${C_R}✗${C_0} $PATCH_ERR"; return 0
+  fi
+  if [ "$PATCH_CHANGED" = 1 ]; then
+    why="cấu hình bị ghi đè: $(IFS='; '; echo "${PATCH_CHANGES[*]}")"
+    parse_patch < <(run_patch apply "$conf" "$XLOG_DIR" "$(api_port_pick)" neko-heal 2>&1)
+    if [ -n "$PATCH_ERR" ] || ! xray_test_file "$conf"; then
+      [ -n "$PATCH_BACKUP" ] && cp -p "$PATCH_BACKUP" "$conf"
+      heal_log "THẤT BẠI: vá xong nhưng Xray báo lỗi, đã trả lại cấu hình. $(printf '%s' "${XRAY_TEST_OUT:-$PATCH_ERR}" | tail -1 | cut -c1-160)"
+      heal_write_state 1 "không vá được cấu hình" 0
+      [ "$mode" = auto ] || echo "  ${C_R}✗${C_0} Vá cấu hình thất bại, đã trả lại bản cũ. Xem: $HEAL_LOG"
+      return 0
+    fi
+    fix_log_owner
+    heal_log "đã vá cấu hình ($why), sao lưu: $PATCH_BACKUP"
+    acted=1; need=1
+  fi
+  api=${PATCH_API:-127.0.0.1:$API_PORT_DEF}
+  down_f="$AGENT_STATE/heal-apidown"
+  local xst; xst=$(systemctl is-active "$XRAY_SERVICE" 2>/dev/null || true)
+  if [ "$xst" = failed ]; then
+    need=1; why=${why:-"Xray bị dừng do lỗi"}
+  elif [ "$xst" != active ]; then
+    if [ "$need" != 1 ]; then heal_write_state "$acted" "$why" "$ok"; return 0; fi   # admin chủ động dừng Xray: không đụng
+  elif ! port_open "${api##*:}"; then
+    n=$(( $(cat "$down_f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$down_f"
+    # API đóng 2 lần kiểm tra liên tiếp (hoặc vừa vá cấu hình) mới khởi động lại, tránh đúng lúc Xray đang khởi động
+    if [ "$need" = 1 ] || [ "$n" -ge 2 ] || [ "$mode" = now ]; then need=1; why=${why:-"API Xray không mở"}; fi
+  else
+    rm -f "$down_f"
+  fi
+  if [ "$need" = 1 ]; then
+    if heal_restart_allowed; then
+      systemctl restart "$XRAY_SERVICE" >/dev/null 2>&1 9>&- || true   # 9>&-: tiến trình con không giữ khoá tự chữa
+      for n in $(seq 1 15); do port_open "${api##*:}" && break; sleep 1; done
+      if port_open "${api##*:}"; then heal_log "đã khởi động lại Xray, API mở lại ($why)"; rm -f "$down_f"
+      else heal_log "đã khởi động lại Xray nhưng API vẫn chưa mở ($why)"; ok=0; fi
+    else
+      heal_log "cần khởi động lại Xray ($why) nhưng đã đạt giới hạn $(heal_get MAX_RESTART) lần/giờ, để lần sau"; ok=0
+    fi
+    acted=1
+  fi
+  if [ -f "$AGENT_ENV" ] && svc_has neko-agent && [ "$(systemctl is-active neko-agent 2>/dev/null || true)" = failed ]; then
+    systemctl restart neko-agent >/dev/null 2>&1 9>&- || true
+    heal_log "neko-agent không chạy, đã khởi động lại"; why=${why:-"neko-agent dừng"}; acted=1
+  fi
+  heal_write_state "$acted" "$why" "$ok"
+  if [ "$mode" != auto ]; then
+    xb=$(xray_bin)
+    if [ "$acted" = 1 ]; then echo "  ${C_G}✔${C_0} Đã chữa: $why"; else echo "  ${C_G}✔${C_0} Không có gì cần chữa: cấu hình đủ, API $api đang mở"; fi
+    [ -z "$xb" ] || { "$xb" api statsquery --server="$api" >/dev/null 2>&1 && echo "  ${C_G}✔${C_0} API trả lời statsquery" || echo "  ${C_Y}⚠${C_0} API chưa trả lời statsquery"; }
+  fi
+  return 0
+}
+menu_heal() {
+  echo "  Tự chữa: $(heal_state_text)"
+  hint "Tự chữa kiểm tra mỗi phút và ngay khi tệp cấu hình Xray thay đổi: nếu bị ghi đè mất API/thống kê/access log"
+  hint "thì vá lại (có sao lưu .bak-neko-heal-*, chạy xray -test trước), rồi khởi động lại Xray (tối đa 3 lần/giờ)."
+  echo
+  echo "   1) Bật tự chữa        2) Tắt tự chữa        3) Chữa ngay        4) Xem nhật ký        0) Quay lại"
+  menu_ask "  ▸ Chọn: "
+  case $MENU_ANS in
+    1) if heal_install; then echo "  ${C_G}✔${C_0} Đã bật tự chữa"; else echo "  ${C_R}✗${C_0} Không bật được (systemd?)"; fi ;;
+    2) heal_uninstall; echo "  Đã tắt tự chữa" ;;
+    3) do_heal now ;;
+    4) if [ -f "$HEAL_LOG" ]; then tail -n 30 "$HEAL_LOG" | sed 's/^/  /'; else echo "  Chưa có nhật ký"; fi ;;
+    *) ;;
+  esac
+  return 0
+}
+
+# ------------------------------------------------------------------ TỐI ƯU MẠNG THEO VỊ TRÍ
+# Mọi hồ sơ đều tối ưu cho KHÁCH Ở VIỆT NAM; khác nhau ở khoảng cách (RTT) từ VPS về Việt Nam.
+net_get() { [ -f "$NET_CONF" ] && grep -m1 "^$1=" "$NET_CONF" | cut -d= -f2- | tr -d '"' || true; }
+net_profile_label() {
+  case $1 in
+    vn)   printf 'VPS tại Việt Nam (khách cùng nước, trễ ~5-30ms)' ;;
+    asia) printf 'VPS gần Việt Nam: Singapore/Hồng Kông/Thái Lan/Malaysia/Đài Loan... (trễ ~20-60ms)' ;;
+    east) printf 'VPS Nhật/Hàn/Trung Quốc (trễ ~50-110ms)' ;;
+    far)  printf 'VPS xa: Mỹ/Châu Âu/Úc (trễ trên 150ms)' ;;
+    *)    printf 'chưa đặt' ;;
+  esac
+}
+net_country() {
+  local c
+  c=$(curl -fsS -m 6 https://ipinfo.io/country 2>/dev/null | tr -dc 'A-Z' | head -c 2 || true)
+  [ ${#c} = 2 ] || c=$(curl -fsS -m 6 'http://ip-api.com/line/?fields=countryCode' 2>/dev/null | tr -dc 'A-Z' | head -c 2 || true)
+  [ ${#c} = 2 ] || c=$(curl -fsS -m 6 https://ifconfig.co/country-iso 2>/dev/null | tr -dc 'A-Z' | head -c 2 || true)
+  printf '%s' "$c"
+}
+# độ trễ thấp nhất (ms) tới vài máy chủ DNS của nhà mạng Việt Nam (VNPT, Viettel, FPT); rỗng nếu không đo được
+net_rtt_vn() {
+  have ping || return 0
+  local h best="" r
+  for h in 203.162.4.191 203.113.131.3 203.113.188.1 210.245.24.20; do
+    r=$(ping -n -c 3 -i 0.3 -W 1 "$h" 2>/dev/null | awk -F'/' '/^(rtt|round-trip)/{print int($4+0.5)}' || true)
+    [[ $r =~ ^[0-9]+$ ]] || continue
+    if [ -z "$best" ] || [ "$r" -lt "$best" ]; then best=$r; fi
+  done
+  printf '%s' "$best"
+}
+net_profile_of() {   # net_profile_of <mã nước> <rtt ms>
+  local c=$1 r=${2:-}
+  case $c in
+    VN) echo vn; return ;;
+    SG|HK|MO|TH|MY|TW|PH|ID|KH|LA|MM|BN) echo asia; return ;;
+    JP|KR|CN) echo east; return ;;
+  esac
+  if [[ $r =~ ^[0-9]+$ ]]; then
+    if [ "$r" -lt 15 ]; then echo vn; elif [ "$r" -lt 70 ]; then echo asia; elif [ "$r" -lt 130 ]; then echo east; else echo far; fi
+    return
+  fi
+  [ -n "$c" ] && echo far || echo asia
+}
+net_ram_mb() { awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024; }
+net_params() {   # net_params <hồ sơ> <game 0/1> : đặt NB (bộ đệm tối đa), NCWND, NLOWAT, NCORK
+  local p=$1 g=$2 ram; ram=$(net_ram_mb)
+  case $p in
+    vn)   NB=16; NCWND=0  ;;
+    asia) NB=32; NCWND=20 ;;
+    east) NB=64; NCWND=32 ;;
+    *)    NB=64; NCWND=32 ;;
+  esac
+  if [ "$ram" -lt 1500 ]; then NB=$((NB / 2)); fi
+  if [ "$ram" -ge 7500 ] && [ "$NB" -lt 128 ]; then NB=$((NB * 2)); fi
+  NB=$((NB * 1024 * 1024))
+  if [ "$g" = 1 ]; then NLOWAT=8192; NCORK=0; else NLOWAT=16384; NCORK=1; fi
+}
+net_xray_dns() {   # máy chủ DNS cho Xray theo hồ sơ (JSON)
+  case ${1:-$(net_get PROFILE)} in
+    # nhà mạng VN chặn/sửa kết quả DNS ở máy chủ DNS của họ: VPS tại VN hỏi DNS qua HTTPS (DoH) cho chắc
+    vn) printf '["https+local://1.1.1.1/dns-query", "https+local://8.8.8.8/dns-query", "localhost"]' ;;
+    *)  printf '["1.1.1.1", "8.8.8.8", "localhost"]' ;;
+  esac
+}
+net_iface() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}' || true; }
+net_write_sysctl() {   # net_write_sysctl <hồ sơ> <game>
+  local p=$1 g=$2 rps=0 ifc q
+  net_params "$p" "$g"
+  ifc=$(net_iface)
+  if [ -n "$ifc" ] && [ "$(nproc 2>/dev/null || echo 1)" -gt 1 ]; then
+    q=$(find "/sys/class/net/$ifc/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
+    [ "$q" = 1 ] && rps=1
+  fi
+  mkdir -p "$(dirname "$SYSCTL_FILE")"
+  cat > "$SYSCTL_FILE" << SYSEOF
+# neko-setup v$VERSION: tối ưu mạng hồ sơ "$p" (game=$g), tạo lúc $STAMP. Khách được ưu tiên: người dùng ở Việt Nam.
+# BBR + fq: đẩy dữ liệu đều (pacing), không làm đầy hàng đợi nên ít trễ khi mạng 4G/5G chập chờn
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+# 4G/5G Viettel/Vinaphone/Mobifone hay có đường đi chặn gói ICMP: tự dò lại MTU khi gói lớn bị nuốt
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1024
+# bộ đệm theo khoảng cách tới Việt Nam (gấp đôi băng thông x độ trễ), giới hạn theo RAM
+net.core.rmem_max = $NB
+net.core.wmem_max = $NB
+net.ipv4.tcp_rmem = 4096 131072 $NB
+net.ipv4.tcp_wmem = 4096 65536 $NB
+# giữ ít dữ liệu chờ gửi trong socket: gói của game/web không phải xếp sau cả khối tải về
+net.ipv4.tcp_notsent_lowat = $NLOWAT
+net.ipv4.tcp_autocorking = $NCORK
+net.ipv4.tcp_fastopen = 3
+# không nhớ ngưỡng cũ của khách: mạng di động đổi liên tục, kết nối mới bắt đầu lại từ đầu cho nhanh
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_rfc1337 = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_synack_retries = 3
+# khách đổi Wi-Fi/4G để lại kết nối chết: giải phóng sau khoảng 100 giây thay vì 15 phút
+net.ipv4.tcp_retries2 = 8
+net.ipv4.tcp_orphan_retries = 2
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_max_syn_backlog = 16384
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_tw_buckets = 262144
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+fs.file-max = 2097152
+fs.nr_open = 2097152
+net.netfilter.nf_conntrack_max = 262144
+net.netfilter.nf_conntrack_tcp_timeout_established = 7200
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 180
+SYSEOF
+  [ "$rps" = 1 ] && echo "net.core.rps_sock_flow_entries = 32768" >> "$SYSCTL_FILE"
+  mkdir -p /etc/modules-load.d /etc/modprobe.d
+  printf 'tcp_bbr\nnf_conntrack\n' > /etc/modules-load.d/neko.conf
+  echo "options nf_conntrack hashsize=65536" > /etc/modprobe.d/neko-conntrack.conf
+  modprobe tcp_bbr 2>/dev/null || true
+  modprobe nf_conntrack 2>/dev/null || true
+  [ -w /sys/module/nf_conntrack/parameters/hashsize ] && { echo 65536 > /sys/module/nf_conntrack/parameters/hashsize; } 2>/dev/null || true
+  sysctl -e --system >/dev/null 2>&1 || true
+  NET_EXPECT="net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.tcp_slow_start_after_idle:0 net.ipv4.tcp_mtu_probing:1 net.ipv4.tcp_notsent_lowat:$NLOWAT net.ipv4.tcp_fastopen:3 net.core.somaxconn:65535 net.core.rmem_max:$NB net.ipv4.tcp_retries2:8"
+  NET_RPS=$rps
+}
+# áp dụng những thứ sysctl không làm được: qdisc fq cho card mạng ngay (không cần khởi động lại),
+# initcwnd cho tuyến mặc định (đỡ chậm lúc mở trang khi VPS ở xa), RPS chia việc nhận gói cho nhiều nhân CPU
+net_runtime() {
+  local ifc cwnd rps qd line base cpus mask f
+  ifc=$(net_iface); [ -n "$ifc" ] || return 0
+  cwnd=$(net_get INITCWND); rps=$(net_get RPS)
+  if have tc; then
+    qd=$(tc qdisc show dev "$ifc" root 2>/dev/null | head -1 || true)
+    case "$qd" in
+      *"qdisc fq "*) ;;
+      *"qdisc mq "*) grep -q 'qdisc fq ' <<< "$(tc qdisc show dev "$ifc" 2>/dev/null)" || tc qdisc del dev "$ifc" root 2>/dev/null || true ;;
+      *) tc qdisc replace dev "$ifc" root fq 2>/dev/null || true ;;
+    esac
+  fi
+  line=$(grep -m1 " dev $ifc " <<< "$(ip -4 route show default 2>/dev/null)" || true)
+  if [ -n "$line" ]; then
+    base=$(printf '%s' "$line" | sed -E 's/ initcwnd [0-9]+//; s/ initrwnd [0-9]+//')
+    if [[ $cwnd =~ ^[0-9]+$ ]] && [ "$cwnd" -gt 10 ]; then
+      # shellcheck disable=SC2086
+      ip route change $base initcwnd "$cwnd" initrwnd "$cwnd" 2>/dev/null || true
+    elif [ "$base" != "$line" ]; then
+      # shellcheck disable=SC2086
+      ip route change $base 2>/dev/null || true
+    fi
+  fi
+  cpus=$(nproc 2>/dev/null || echo 1)
+  for f in /sys/class/net/"$ifc"/queues/rx-*/rps_cpus; do
+    [ -w "$f" ] || continue
+    if [ "$rps" = 1 ] && [ "$cpus" -gt 1 ]; then
+      mask=$(printf '%x' $(( (1 << (cpus > 31 ? 31 : cpus)) - 1 )))
+      echo "$mask" > "$f" 2>/dev/null || true
+      echo 4096 > "${f%rps_cpus}rps_flow_cnt" 2>/dev/null || true
+    fi
+  done
+  return 0
+}
+net_service_install() {
+  [ -f "$SHARE/neko-setup.sh" ] || install_self || return 0
+  cat > "$UNIT_DIR/neko-net.service" <<EOF
+[Unit]
+Description=Neko: ap dung toi uu mang (qdisc fq, initcwnd, RPS) sau khi khoi dong
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $SHARE/neko-setup.sh --net-boot
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$UNIT_DIR/neko-net.service"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable neko-net.service >/dev/null 2>&1 || true
+}
+net_apply() {   # net_apply <hồ sơ> <game> <mã nước> <rtt> [hồ sơ chọn tay]
+  local p=$1 g=$2 c=${3:-} r=${4:-} man=${5:-}
+  net_write_sysctl "$p" "$g"
+  net_params "$p" "$g"
+  mkdir -p "$(dirname "$NET_CONF")"
+  cat > "$NET_CONF" << EOF
+PROFILE=$p
+GAME=$g
+COUNTRY=$c
+RTT_VN=$r
+INITCWND=$NCWND
+RPS=$NET_RPS
+BUF=$NB
+APPLIED=$STAMP
+NET_EXPECT="$NET_EXPECT"
+EOF
+  [ -z "$man" ] || echo "PROFILE_MANUAL=$man" >> "$NET_CONF"
+  net_runtime
+  net_service_install
+  return 0
+}
+net_apply_auto() {   # tự nhận vị trí (giữ hồ sơ/chế độ game đã chọn tay nếu có)
+  local c r p g
+  c=$(net_country); r=$(net_rtt_vn)
+  local man; man=$(net_get PROFILE_MANUAL)
+  p=${man:-$(net_profile_of "$c" "$r")}
+  g=$(net_get GAME); [ -n "$g" ] || g=1
+  net_apply "$p" "$g" "$c" "$r" "$man"
+  [ "${1:-}" = quiet ] || net_show
+  return 0
+}
+net_revert() {
+  local ifc line base f
+  rm -f "$SYSCTL_FILE" /etc/modprobe.d/neko-conntrack.conf
+  systemctl disable neko-net.service >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/neko-net.service"; systemctl daemon-reload >/dev/null 2>&1 || true
+  ifc=$(net_iface)
+  if [ -n "$ifc" ]; then
+    line=$(grep -m1 " dev $ifc " <<< "$(ip -4 route show default 2>/dev/null)" || true)
+    base=$(printf '%s' "$line" | sed -E 's/ initcwnd [0-9]+//; s/ initrwnd [0-9]+//')
+    # shellcheck disable=SC2086
+    [ "$base" = "$line" ] || ip route change $base 2>/dev/null || true
+    for f in /sys/class/net/"$ifc"/queues/rx-*/rps_cpus; do [ -w "$f" ] && echo 0 > "$f" 2>/dev/null; done
+  fi
+  rm -f "$NET_CONF"
+  sysctl --system >/dev/null 2>&1 || true
+  return 0
+}
+net_show() {
+  local k exp cur bad=0 ifc
+  echo "  Hồ sơ    : ${C_B}$(net_profile_label "$(net_get PROFILE)")${C_0}"
+  echo "  Vị trí   : nước ${C_B}$(net_get COUNTRY | sed 's/^$/không rõ/')${C_0}, trễ tới nhà mạng VN ${C_B}$(net_get RTT_VN | sed 's/^$/không đo được/; s/^[0-9]*$/& ms/')${C_0}"
+  echo "  Chơi game: $( [ "$(net_get GAME)" = 1 ] && echo "${C_G}bật${C_0} (ưu tiên trễ thấp)" || echo "tắt (ưu tiên tốc độ tải)")"
+  echo "  Bộ đệm   : $(( $(net_get BUF | sed 's/^$/0/') / 1048576 )) MB, initcwnd $(net_get INITCWND | sed 's/^0$/mặc định/'), RPS $( [ "$(net_get RPS)" = 1 ] && echo bật || echo 'không cần')"
+  ifc=$(net_iface)
+  [ -z "$ifc" ] || echo "  Card mạng: $ifc, qdisc $(tc qdisc show dev "$ifc" root 2>/dev/null | awk '{print $2}' | head -1)"
+  for k in $(net_get NET_EXPECT); do
+    exp=${k##*:}; cur=$(sysctl -n "${k%%:*}" 2>/dev/null | tr -s '\t ' ' ' || true)
+    if [ "$cur" != "$exp" ]; then
+      bad=1; echo "  ${C_R}✗${C_0} ${k%%:*} = ${cur:-?} (cần $exp) — bị tệp khác ghi đè: $(grep -rls "^[[:space:]]*${k%%:*}[[:space:]]*=" /etc/sysctl.conf /etc/sysctl.d 2>/dev/null | grep -v "$SYSCTL_FILE" | tr '\n' ' ')"
+    fi
+  done
+  [ "$bad" = 1 ] || echo "  ${C_G}✔${C_0} Các giá trị đang có hiệu lực đúng như hồ sơ"
+  return 0
+}
+menu_net() {
+  [ -f "$NET_CONF" ] && net_show || echo "  Chưa tối ưu mạng bằng neko-setup."
+  echo
+  echo "   1) Tự nhận vị trí VPS và tối ưu"
+  echo "   2) Chọn hồ sơ bằng tay"
+  echo "   3) Bật/tắt chế độ chơi game (ưu tiên trễ thấp)"
+  echo "   4) Bỏ toàn bộ tối ưu mạng của neko-setup"
+  echo "   0) Quay lại"
+  menu_ask "  ▸ Chọn: "
+  case $MENU_ANS in
+    1) sed -i '/^PROFILE_MANUAL=/d' "$NET_CONF" 2>/dev/null || true
+       echo "  Đang đo vị trí và độ trễ tới Việt Nam..."; net_apply_auto ;;
+    2) echo "   1) $(net_profile_label vn)"; echo "   2) $(net_profile_label asia)"; echo "   3) $(net_profile_label east)"; echo "   4) $(net_profile_label far)"
+       menu_ask "  ▸ Chọn hồ sơ: "
+       local p=""; case $MENU_ANS in 1) p=vn ;; 2) p=asia ;; 3) p=east ;; 4) p=far ;; esac
+       if [ -n "$p" ]; then
+         local g; g=$(net_get GAME); g=${g:-1}
+         net_apply "$p" "$g" "$(net_get COUNTRY)" "$(net_get RTT_VN)" "$p"; net_show
+       fi ;;
+    3) local g p; g=$(net_get GAME); p=$(net_get PROFILE)
+       [ -n "$p" ] || { echo "  Hãy tối ưu (mục 1) trước"; return 0; }
+       if [ "$g" = 1 ]; then g=0; else g=1; fi
+       net_apply "$p" "$g" "$(net_get COUNTRY)" "$(net_get RTT_VN)" "$(net_get PROFILE_MANUAL)"; net_show ;;
+    4) menu_ask "  ▸ Gõ y để bỏ tối ưu mạng (một số giá trị giữ tới lần khởi động lại VPS): "
+       case ${MENU_ANS,,} in y|yes) net_revert; echo "  Đã bỏ tối ưu mạng" ;; esac ;;
+    *) ;;
+  esac
+  hint "Máy chủ DNS mà Xray dùng theo hồ sơ (VPS tại VN dùng DNS qua HTTPS) chỉ đổi khi cài lại cấu hình (mục 9)."
+  return 0
+}
+
 parse_args() {
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1639,6 +3566,14 @@ parse_args() {
       --new-uuid)  MODE=newuuid; if [ $# -ge 2 ] && [[ $2 != -* ]]; then ARG_UUID=$2; shift; fi ;;
       --cert)      MODE=cert ;;
       --menu)      MODE=menu ;;
+      --join)      MODE="join" ;;
+      --heal)      MODE=heal ;;
+      --auto)      HEAL_MODE=auto ;;
+      --net)       MODE=net ;;
+      --net-boot)  MODE=netboot ;;
+      --net-auto)  MODE=netauto ;;
+      --agent-status) MODE=agentstatus ;;
+      --agent-uninstall) MODE=agentuninstall ;;
       -h|--help)   usage ;;
       *) die "Tham số không hợp lệ: $1 (xem -h)" ;;
     esac
@@ -1664,35 +3599,46 @@ menu_svc() {
 }
 menu_uses_nginx() { command -v nginx >/dev/null && [ -e /etc/nginx/sites-enabled/vpn ]; }
 menu_header() {
-  local xv n=0
+  local xv n=0 nd
   printf '\033[H\033[2J'
-  echo "${C_B}${C_C}==================== NEKO MENU ====================${C_0}"
+  echo "${C_B}${C_C}===================== NEKO MENU =====================${C_0}"
   echo "  ${C_D}neko-setup v$VERSION${C_0}"
   if [ -f "$CONF" ]; then
     xv=$(xray version 2>/dev/null | head -1 | awk '{print $2}' || true)
     [ -s "$LINKS" ] && n=$(grep -c '^vless://' "$LINKS" || true)
-    echo "  Xray  : $(menu_svc xray)${xv:+  ${C_D}(Xray $xv)${C_0}}"
-    if menu_uses_nginx; then echo "  nginx : $(menu_svc nginx)"; fi
-    echo "  Link  : $n cấu hình"
+    echo "  Xray   : $(menu_svc xray)${xv:+  ${C_D}(Xray $xv)${C_0}}"
+    if menu_uses_nginx; then echo "  nginx  : $(menu_svc nginx)"; fi
+    echo "  Link   : $n cấu hình"
   else
-    echo "  ${C_Y}VPS chưa có node do neko-setup cài. Chọn 9 để cài.${C_0}"
+    echo "  ${C_Y}VPS chưa có cấu hình VLESS do neko-setup cài. Chọn 9 để cài, hoặc 11 nếu đã có Xray.${C_0}"
   fi
-  echo "${C_C}---------------------------------------------------${C_0}"
+  if [ -f "$AGENT_ENV" ]; then
+    nd=$(grep -m1 '^NODE_NAME=' "$AGENT_ENV" 2>/dev/null | cut -d= -f2- || true)
+    echo "  Panel  : ${C_B}${nd:-?}${C_0}, agent $(menu_svc neko-agent), tự chữa $( [ "$(systemctl is-active neko-heal.timer 2>/dev/null || true)" = active ] && echo "${C_G}bật${C_0}" || echo "${C_Y}tắt${C_0}")"
+  else
+    echo "  Panel  : ${C_Y}chưa đưa lên Neko Panel${C_0} (mục 11)"
+  fi
+  if [ -f "$NET_CONF" ]; then
+    echo "  Mạng   : hồ sơ ${C_B}$(grep -m1 '^PROFILE=' "$NET_CONF" | cut -d= -f2)${C_0}, chơi game $( [ "$(grep -m1 '^GAME=' "$NET_CONF" | cut -d= -f2)" = 1 ] && echo bật || echo tắt)"
+  fi
+  echo "${C_C}-----------------------------------------------------${C_0}"
   cat << MENU
-   1) Kiểm tra các đường
-   2) Xem link VLESS
-   3) Đổi UUID tất cả cấu hình (áp dụng ngay)
-   4) Đổi Origin Certificate
-   5) Xem kết nối và tải
-   6) Khởi động lại Xray và nginx
-   7) Xem nhật ký Xray (50 dòng cuối)
-   8) Chẩn đoán lỗi kết nối (ghi nhật ký khi test trên app)
-   9) Thay đổi cấu hình / cài lại
-  10) Cập nhật Xray-core lên bản mới nhất
-  11) Gỡ toàn bộ
-   0) Thoát
+  ${C_B}NODE VLESS${C_0}
+   1) Kiểm tra các đường                 6) Khởi động lại Xray và nginx
+   2) Xem link VLESS                     7) Xem nhật ký Xray (50 dòng cuối)
+   3) Đổi UUID tất cả cấu hình           8) Chẩn đoán lỗi kết nối
+   4) Đổi Origin Certificate             9) Thay đổi cấu hình / cài lại
+   5) Xem kết nối và tải                10) Cập nhật Xray-core
+  ${C_B}NEKO PANEL${C_0}
+  11) Đưa VPS lên Neko Panel (nhập mật khẩu tạo trên panel)
+  12) Agent tự chữa (giữ API Xray luôn bật)
+  13) Tối ưu mạng theo vị trí VPS (ưu tiên khách Việt Nam, chơi game)
+  14) Tình trạng agent và kết nối panel
+  15) Gỡ agent khỏi VPS này
+  ${C_B}KHÁC${C_0}
+  16) Gỡ toàn bộ                         0) Thoát
 MENU
-  echo "${C_C}===================================================${C_0}"
+  echo "${C_C}=====================================================${C_0}"
   return 0
 }
 menu_need_node() {
@@ -1778,7 +3724,7 @@ menu_diag() {
   cp -a "$CONF" "$DIAG_BAK"
   if ! python3 -c 'import json,sys
 c=json.load(open(sys.argv[1])); l=c.setdefault("log",{})
-l["loglevel"]="info"; l["error"]=sys.argv[2]; l["access"]="none"
+l["loglevel"]="info"; l["error"]=sys.argv[2]
 json.dump(c,open(sys.argv[1],"w"),indent=2)' "$CONF" "$dlog" || ! xray run -test -c "$CONF" >/dev/null 2>&1; then
     mv -f "$DIAG_BAK" "$CONF"; DIAG_BAK=""
     echo "  ${C_R}✗${C_0} Không bật được nhật ký chi tiết, giữ nguyên cấu hình"; return 0
@@ -1903,9 +3849,8 @@ do_menu() {
   [ "$TTY_OK" = 1 ] || die "Cần terminal để dùng menu"
   local had=0 ns
   [ -x /usr/local/bin/nekomenu ] && had=1
-  if [ -f "$CONF" ]; then install_commands; fi
-  ns=$SHARE/neko-setup.sh
-  [ -x "$ns" ] || ns=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  install_commands
+  ns=$(self_path); [ -n "$ns" ] || ns=$0
   if [ "$had" = 0 ] && [ -x /usr/local/bin/nekomenu ]; then
     echo "  ${C_G}✔${C_0} Đã cài lệnh nekomenu: lần sau chỉ cần gõ nekomenu"; sleep 2
   fi
@@ -1924,11 +3869,17 @@ do_menu() {
       8) menu_diag ;;
       9) bash "$ns" || true ;;
       10) menu_update_xray ;;
-      11) bash "$ns" --uninstall || true
+      11) bash "$ns" --join || true ;;
+      12) relaxed menu_heal || true ;;
+      13) relaxed menu_net || true ;;
+      14) relaxed agent_status || true ;;
+      15) menu_ask "  ▸ Gỡ Neko Agent khỏi VPS này? VPS sẽ hiện 'mất kết nối' trên panel. Gõ y để gỡ: "
+          case ${MENU_ANS,,} in y|yes) relaxed agent_uninstall || true ;; *) echo "  Đã huỷ" ;; esac ;;
+      16) bash "$ns" --uninstall || true
           if [ ! -f "$CONF" ] && [ ! -e "$SHARE/neko-setup.sh" ]; then echo "  Đã gỡ xong, thoát menu."; exit 0; fi ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
-      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 11${C_0}"; sleep 1; continue ;;
+      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 16${C_0}"; sleep 1; continue ;;
     esac
     menu_pause
   done
@@ -1944,6 +3895,13 @@ main() {
     newuuid)   do_new_uuid;  exit 0 ;;
     cert)      do_cert;      exit 0 ;;
     menu)      do_menu;      exit 0 ;;
+    join)      J_YES=$ASSUME_YES; install_commands >/dev/null 2>&1 || true; if relaxed do_join; then exit 0; else exit 1; fi ;;
+    heal)      relaxed do_heal "${HEAL_MODE:-now}"; exit 0 ;;
+    net)       [ "$TTY_OK" = 1 ] || die "Cần terminal"; relaxed menu_net; exit 0 ;;
+    netauto)   relaxed net_apply_auto; exit 0 ;;
+    netboot)   relaxed net_runtime; exit 0 ;;
+    agentstatus) relaxed agent_status; exit 0 ;;
+    agentuninstall) relaxed agent_uninstall; exit 0 ;;
   esac
   WARN_FILE=$(mktemp)
   [[ $VLESS_ENC =~ ^[01]$ ]] || die "NEKO_VLESS_ENC chỉ nhận 0 hoặc 1"
@@ -1967,6 +3925,13 @@ main() {
     [ "$TTY_OK" = 1 ] || die "Không có terminal để nhập. Dùng: bash $0 -c file.conf -y"
     PUBLIC_IP=$(detect_ip)
     echo "${C_B}neko-setup v$VERSION${C_0} — cài node VLESS đa giao thức"
+    if [ -f "$CONF" ] && [ ! -f "$SAVED" ] && [ ! -f "$STATE" ]; then
+      echo "${C_Y}VPS đang có cấu hình Xray không do neko-setup tạo ($CONF).${C_0}"
+      echo "Cài đặt sẽ thay toàn bộ inbound bằng các cấu hình của neko-setup (bản cũ được sao lưu)."
+      [ ! -f "$AGENT_ENV" ] || echo "VPS đang ở trên Neko Panel: tên cổng đổi thì phải phân loại lại cấu hình trên panel."
+      local go; read -r -p "Gõ y để tiếp tục, Enter để huỷ: " go </dev/tty || go=""
+      case ${go,,} in y|yes) ;; *) echo "Đã huỷ, chưa thay đổi gì."; exit 0 ;; esac
+    fi
     echo "${C_D}Enter để chấp nhận giá trị mặc định/giá trị đang có trong [ ].${C_0}"
     setup_cert 0 || true
     pause_after_paste
