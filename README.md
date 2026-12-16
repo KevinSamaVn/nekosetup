@@ -23,6 +23,8 @@ Tên trong bảng là tên mặc định hiện trong app (đổi được ở c
 - Các cấu hình XHTTP có `xPaddingBytes` = `100-1000` ở cả server và link.
 - Cấu hình 7: path mặc định là `/`, server nhận cả path đã nhập lẫn `/`.
 
+**v7.4:** mục chẩn đoán (`nekomenu` 8) giải thích đúng lỗi `handshake failed > EOF`, tách lỗi WebSocket, và thêm bảng theo từng tên miền/cổng từ nginx để biết lỗi nằm ở cấu hình nào.
+
 **v7.3:** đổi tên WEBSOCKET thành WS; cấu hình 5 chuyển sang `mode=auto` và nhận thêm cổng 443; bắt tay VLESS Encryption không còn khoảng chờ ngẫu nhiên (Real delay nhanh và đều hơn); bỏ early data ở cấu hình 1 (HTTP cổng 80 không mã hoá, dễ bị thiết bị nhà mạng chặn header lớn); thêm mục chẩn đoán lỗi kết nối trong `nekomenu`. Chạy lại script rồi **gửi lại toàn bộ link mới** cho khách (link cũ vẫn chạy nhưng chậm hơn).
 
 **v7.2:** thêm menu lệnh `nekomenu`.
@@ -116,7 +118,12 @@ Gõ `nekomenu` (không cần nhớ lệnh nào khác), nhập số thứ tự r�
 
 - Đầu menu hiện trạng thái Xray, nginx và số cấu hình đang có.
 - Mục 3 hỏi lại trước khi đổi: gõ `y` để tạo UUID ngẫu nhiên, dán UUID nếu muốn dùng UUID của bạn, Enter để huỷ.
-- Mục 8 bật nhật ký chi tiết của Xray, chờ bạn test Real delay / kết nối trên app, rồi tóm tắt: bao nhiêu kết nối tới được VPS, lỗi nào gặp nhiều nhất và gợi ý cách sửa. Nếu app báo timeout mà VPS không ghi nhận gì, lỗi nằm trên đường đi (address, nhà mạng, CDN) chứ không ở VPS. Nhật ký đầy đủ lưu ở `/root/neko-diag-*.txt`. Xray khởi động lại 2 lần trong lúc chẩn đoán.
+- Mục 8 bật nhật ký chi tiết của Xray và nginx, chờ bạn test Real delay / kết nối trên app, rồi tóm tắt:
+  - bao nhiêu kết nối tới được VPS và lỗi nào gặp nhiều nhất;
+  - bảng theo từng `cổng tên-miền`: số kết nối WS, số yêu cầu XHTTP GET/POST, số phiên XHTTP **có tải xuống nhưng không có tải lên** (dữ liệu chiều lên bị chặn/trễ trên đường đi), số lỗi 4xx/5xx;
+  - `handshake failed > EOF` nghĩa là kết nối bị đóng trước khi có dữ liệu VLESS (app bỏ cuộc vì timeout, hoặc máy quét Internet dò cổng TCP 2053/2443), **không phải sai khoá**; sai khoá hiện là `message authentication failed`.
+  
+  Nếu app báo timeout mà VPS không ghi nhận gì, lỗi nằm trên đường đi (address, nhà mạng, CDN). Nhật ký đầy đủ lưu ở `/root/neko-diag-*.txt`. Xray khởi động lại 2 lần trong lúc chẩn đoán.
 - Mục 10 sao lưu Xray cũ, cài bản mới, kiểm tra cấu hình và khởi động lại; nếu bản mới không chạy được thì tự trả về bản cũ.
 - Mục 11 vẫn yêu cầu gõ `XOA` để xác nhận.
 - Chạy bằng user thường thì `nekomenu` tự gọi `sudo`.

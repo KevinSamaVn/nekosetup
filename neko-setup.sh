@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="7.3"
+VERSION="7.4"
 
 XDIR=/usr/local/etc/xray
 CONF=$XDIR/config.json
@@ -98,7 +98,10 @@ NEKO_TMP=(); ECHO_OFF=0; CERT_PASTED=0; DIAG_BAK=""
 on_exit() {
   [ "$BASHPID" = "$$" ] || return 0
   if [ "$ECHO_OFF" = 1 ]; then stty echo </dev/tty 2>/dev/null || true; fi
-  if [ -n "$DIAG_BAK" ] && [ -f "$DIAG_BAK" ]; then mv -f "$DIAG_BAK" "$CONF"; systemctl restart xray 2>/dev/null || true; fi
+  if [ -n "$DIAG_BAK" ] && [ -f "$DIAG_BAK" ]; then
+    mv -f "$DIAG_BAK" "$CONF"; systemctl restart xray 2>/dev/null || true
+    if grep -qs 'default 1' /etc/nginx/conf.d/neko-diag.conf; then printf 'map $host $neko_diag { default 0; }\n' > /etc/nginx/conf.d/neko-diag.conf; systemctl reload nginx 2>/dev/null || true; fi
+  fi
   local f; for f in "${NEKO_TMP[@]:-}" "$WARN_FILE"; do [ -z "$f" ] || rm -f "$f"; done
   return 0
 }
@@ -786,7 +789,7 @@ xh_location() {
   cat << EOF
 
     location $1/ {
-        access_log off;
+        access_log /var/log/nginx/neko-diag.log nekodiag if=\$neko_diag;
         client_max_body_size 0;
         client_body_timeout 1h;
         grpc_pass grpc://neko_$2;
@@ -819,7 +822,7 @@ ws_location() {
     location = $1 {
         error_page 418 = @decoy;
         if (\$http_upgrade !~* "^websocket\$") { return 418; }
-        access_log off;
+        access_log /var/log/nginx/neko-diag.log nekodiag if=\$neko_diag;
         proxy_pass http://127.0.0.1:$(ws_port "$1");
         proxy_http_version 1.1;
         proxy_redirect off;
@@ -979,7 +982,8 @@ DECOYEOF
   sed -i -E 's/^([[:space:]]*)worker_connections[[:space:]]+[0-9]+;/\1worker_connections 32768;/' $nc
   sed -i -E 's/^([[:space:]]*)#[[:space:]]*multi_accept on;/\1multi_accept on;/' $nc
   grep -q '^worker_rlimit_nofile' $nc || sed -i '1i worker_rlimit_nofile 262144;' $nc
-  printf 'server_tokens off;\nreset_timedout_connection on;\n' > /etc/nginx/conf.d/neko.conf
+  printf 'server_tokens off;\nreset_timedout_connection on;\nlog_format nekodiag '"'"'$msec $server_port $host $request_method $uri $status $request_time'"'"';\n' > /etc/nginx/conf.d/neko.conf
+  printf 'map $host $neko_diag { default 0; }\n' > /etc/nginx/conf.d/neko-diag.conf
   gen_nginx_site > /etc/nginx/sites-available/vpn
   ln -sf /etc/nginx/sites-available/vpn /etc/nginx/sites-enabled/vpn
   rm -f /etc/nginx/sites-enabled/default
@@ -1583,7 +1587,7 @@ LIST
   fi
 
   echo; echo "Đang gỡ..."
-  rm -f /etc/nginx/sites-enabled/vpn /etc/nginx/sites-available/vpn /etc/nginx/conf.d/neko.conf /etc/nginx/cloudflare.conf
+  rm -f /etc/nginx/sites-enabled/vpn /etc/nginx/sites-available/vpn /etc/nginx/conf.d/neko.conf /etc/nginx/conf.d/neko-diag.conf /var/log/nginx/neko-diag.log /etc/nginx/cloudflare.conf
   [ -f /root/nginx.conf.orig ] && cp -a /root/nginx.conf.orig /etc/nginx/nginx.conf
   rm -rf "$DECOY"; rm -f /etc/ssl/certs/default.crt /etc/ssl/private/default.key
   if [ "$nginx_rm" = 1 ]; then
@@ -1760,11 +1764,12 @@ menu_update_xray() {
 }
 menu_diag() {
   menu_need_node || return 0
-  echo "  Chẩn đoán: bật nhật ký chi tiết của Xray trong lúc bạn test trên app, rồi tóm tắt lỗi."
+  echo "  Chẩn đoán: bật nhật ký chi tiết của Xray và nginx trong lúc bạn test trên app, rồi tóm tắt."
   echo "  ${C_Y}Xray khởi động lại 2 lần (lúc bắt đầu và kết thúc), kết nối đang chạy bị ngắt vài giây.${C_0}"
   menu_ask "  ▸ Gõ y để bắt đầu (Enter = huỷ): "
   case ${MENU_ANS,,} in y|yes) ;; *) echo "  Đã huỷ"; return 0 ;; esac
-  local dlog=/var/log/xray/neko-diag.log nlog=/var/log/nginx/error.log nsize=0 u out n_ok n_err
+  local dlog=/var/log/xray/neko-diag.log nlog=/var/log/nginx/error.log alog=/var/log/nginx/neko-diag.log
+  local sw=/etc/nginx/conf.d/neko-diag.conf nsize=0 u out n_ok n_err n_eof n_wsf ngx=0 nx=0
   out=/root/neko-diag-$(date +%Y%m%d-%H%M%S).txt
   mkdir -p /var/log/xray
   u=$(systemctl show -p User --value xray 2>/dev/null || true); [ -n "$u" ] || u=root
@@ -1779,25 +1784,36 @@ json.dump(c,open(sys.argv[1],"w"),indent=2)' "$CONF" "$dlog" || ! xray run -test
     echo "  ${C_R}✗${C_0} Không bật được nhật ký chi tiết, giữ nguyên cấu hình"; return 0
   fi
   if [ -f "$nlog" ]; then nsize=$(stat -c %s "$nlog" 2>/dev/null || echo 0); fi
+  if [ -f "$sw" ] && menu_uses_nginx; then
+    : > "$alog"; chown www-data "$alog" 2>/dev/null || true
+    printf 'map $host $neko_diag { default 1; }\n' > "$sw"
+    if nginx -t >/dev/null 2>&1 && systemctl reload nginx; then ngx=1
+    else printf 'map $host $neko_diag { default 0; }\n' > "$sw"; fi
+  fi
   systemctl restart xray || true
   sleep 1
   if [ "$(systemctl is-active xray 2>/dev/null || true)" != active ]; then
     mv -f "$DIAG_BAK" "$CONF"; DIAG_BAK=""; systemctl restart xray || true
+    diag_ngx_off "$ngx"
     echo "  ${C_R}✗${C_0} Xray không chạy được với nhật ký chi tiết, đã trả lại cấu hình cũ"; return 0
   fi
   echo "  ${C_G}✔${C_0} Đã bật nhật ký chi tiết."
   echo "  Bây giờ mở app: test Real delay 2-3 lần và thử kết nối các cấu hình bị timeout."
   menu_ask "  ▸ Làm xong thì nhấn Enter để dừng và xem kết quả: "
   mv -f "$DIAG_BAK" "$CONF"; DIAG_BAK=""
+  diag_ngx_off "$ngx"
   systemctl restart xray || true
   {
     echo "neko-diag $(date '+%F %T') - neko-setup v$VERSION - $(xray version 2>/dev/null | head -1)"
     echo "== Xray"; cat "$dlog"
     echo "== nginx error.log"; if [ -f "$nlog" ]; then tail -c +$((nsize + 1)) "$nlog"; fi
+    echo "== nginx (Cloudflare/CloudFront -> VPS)"; if [ "$ngx" = 1 ]; then cat "$alog"; fi
   } > "$out" 2>/dev/null
-  chmod 600 "$out"; rm -f "$dlog"
+  chmod 600 "$out"; rm -f "$dlog"; : > "$alog" 2>/dev/null || true
   n_ok=$(grep -c 'proxy/vless/inbound: received request' "$out" || true)
   n_err=$(diag_errors "$out" | wc -l)
+  n_eof=$(grep -cE 'handshake failed > (EOF|unexpected EOF)$' "$out" || true)
+  n_wsf=$(grep -cE 'handshake failed > websocket:' "$out" || true)
   echo
   echo "  Kết nối VLESS tới được VPS (bắt tay thành công): ${C_B}$n_ok${C_0}"
   echo "  Lỗi ghi nhận trên VPS: ${C_B}$n_err${C_0}"
@@ -1805,30 +1821,82 @@ json.dump(c,open(sys.argv[1],"w"),indent=2)' "$CONF" "$dlog" || ! xray run -test
     echo "  Các lỗi gặp nhiều nhất:"
     diag_errors "$out" | sed -E 's/^[0-9/]+ [0-9:.]+ //; s/\[[0-9]+\] //; s/^\[(error|warn|crit|alert)\] [0-9]+#[0-9]+: \*[0-9]+ //; s/, client: .*//; s/([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?/IP/g' \
       | cut -c1-160 | sort | uniq -c | sort -rn | head -8 | sed 's/^/   /'
-    diag_hints "$out"
-  elif [ "$n_ok" -eq 0 ]; then
-    echo "  ${C_Y}Không có yêu cầu nào tới VPS trong lúc test: các lần timeout không đi tới được VPS.${C_0}"
-    echo "  ${C_Y}Nguyên nhân nằm trên đường đi (address, nhà mạng, Cloudflare/CloudFront), không phải ở VPS.${C_0}"
-  else
-    echo "  ${C_G}Không có lỗi trên VPS.${C_0} Nếu app vẫn báo timeout, các yêu cầu đó không tới được VPS:"
-    echo "  nguyên nhân nằm trên đường đi (address, nhà mạng, Cloudflare/CloudFront), không phải ở VPS."
+  fi
+  if [ "$ngx" = 1 ]; then
+    echo "  Theo nginx (yêu cầu từ Cloudflare/CloudFront tới VPS):"
+    sed -n '/^== nginx (Cloudflare/,$p' "$out" | diag_ngx_table
+    nx=$(sed -n '/^== nginx (Cloudflare/,$p' "$out" | diag_ngx_table nopost)
+  fi
+  if [ "$n_eof" -gt 0 ]; then
+    echo "  - ${C_B}handshake failed > EOF${C_0} ($n_eof): kết nối được mở nhưng bị đóng trước khi có dữ liệu VLESS."
+    echo "    Không phải sai khoá. Thường do app bỏ cuộc vì chờ quá lâu (timeout), hoặc máy quét trên Internet dò cổng TCP trực tiếp."
+    if [ "$ngx" = 1 ]; then
+      echo "    Phiên XHTTP có tải xuống nhưng không có dữ liệu tải lên: ${C_B}$nx${C_0}."
+      if [ "$nx" -gt 0 ]; then echo "    -> Khoảng $nx lỗi do dữ liệu chiều lên của XHTTP không tới được VPS (bị chặn/trễ trên đường đi)."; fi
+      if [ "$n_eof" -gt "$nx" ]; then echo "    -> Khoảng $((n_eof - nx)) lỗi còn lại đến từ cổng trực tiếp (REALITY/TCP), thường là máy quét dò cổng, vô hại."; fi
+    fi
+  fi
+  if [ "$n_wsf" -gt 0 ]; then
+    echo "  - ${C_B}WebSocket đóng trước khi có dữ liệu${C_0} ($n_wsf): app bỏ cuộc vì chờ quá lâu, hoặc CDN không chuyển dữ liệu đầu (early data)."
+    echo "    Nếu xảy ra nhiều ở cấu hình CloudFront 443, thử xoá ?ed=2048 khỏi path trong app."
+  fi
+  diag_hints "$out"
+  if [ "$n_err" -eq 0 ]; then
+    if [ "$n_ok" -eq 0 ]; then
+      echo "  ${C_Y}Không có yêu cầu nào tới VPS trong lúc test: các lần timeout không đi tới được VPS.${C_0}"
+    else
+      echo "  ${C_G}Không có lỗi trên VPS.${C_0} Nếu app vẫn báo timeout, các yêu cầu đó không tới được VPS."
+    fi
+    echo "  Nguyên nhân nằm trên đường đi (address, nhà mạng, Cloudflare/CloudFront), không phải ở VPS."
   fi
   echo "  Nhật ký đầy đủ: $out"
   return 0
 }
+diag_ngx_off() {
+  [ "$1" = 1 ] || return 0
+  printf 'map $host $neko_diag { default 0; }\n' > /etc/nginx/conf.d/neko-diag.conf
+  systemctl reload nginx || true
+  return 0
+}
+diag_ngx_table() {
+  awk -v mode="${1:-table}" '
+    NF >= 7 && $1 ~ /^[0-9.]+$/ {
+      k = $2 " " $3
+      if ($6 == 101) { ws[k]++; keys[k] = 1; next }
+      sid = ""
+      if (match($5, /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/)) sid = substr($5, RSTART, RLENGTH)
+      keys[k] = 1
+      if ($6 >= 400) err[k]++
+      if ($4 == "GET") { get[k]++; if (sid != "") g[k SUBSEP sid] = 1 }
+      else if ($4 == "POST") { post[k]++; if (sid != "") pst[k SUBSEP sid] = 1 }
+    }
+    END {
+      for (x in g) { split(x, a, SUBSEP); if (!(x in pst)) nop[a[1]]++ }
+      total = 0
+      for (k in keys) {
+        total += nop[k] + 0
+        if (mode == "table")
+          printf "   %-28s WS %d | XHTTP: GET %d, POST %d, phiên không có tải lên %d, lỗi 4xx/5xx %d\n", k, ws[k] + 0, get[k] + 0, post[k] + 0, nop[k] + 0, err[k] + 0
+      }
+      if (mode == "nopost") print total + 0
+      else if (length(keys) == 0) print "   (không có yêu cầu nào qua nginx)"
+    }'
+}
 diag_errors() {
   grep -E 'inbound: connection ends|handshake failed|replay detected|expired ticket|invalid|failed to (open|dial|lookup|read|find|handle)|app/dns: .*fail|splithttp: .*(fail|err)|\[Warning\]|\[Error\]|\[(error|crit|alert)\]' "$1" \
-    | grep -vE 'core: Xray .* started|listening|close 1006|body closed by handler|context canceled|use of closed network connection|io: read/write on closed pipe|SSL_do_handshake\(\) failed|client sent invalid' || true
+    | awk '/handshake failed|replay detected|expired ticket/ { print; next }
+           /core: Xray .* started|listening|close 1006|body closed by handler|context canceled|use of closed network connection|io: read\/write on closed pipe|SSL_do_handshake\(\) failed|client sent invalid|setrlimit/ { next }
+           { print }' || true
 }
 diag_hints() {
   local f=$1
-  if grep -q 'handshake failed' "$f"; then echo "  - handshake failed: app dùng link cũ/sai khoá VLESS Encryption, hoặc app có Xray-core cũ. Nhập lại link mới (mục 2)."; fi
+  if grep -q 'message authentication failed' "$f"; then echo "  - message authentication failed: app dùng link cũ/sai khoá VLESS Encryption. Nhập lại link mới (mục 2)."; fi
   if grep -q 'replay detected' "$f"; then echo "  - replay detected: dữ liệu bắt tay bị gửi lặp lại (mạng/CDN gửi lại), Xray chặn để chống tấn công."; fi
   if grep -q 'expired ticket' "$f"; then echo "  - expired ticket: bình thường ngay sau khi Xray khởi động lại, app tự bắt tay lại."; fi
   if grep -qiE 'invalid padding|x_padding' "$f"; then echo "  - padding: app không gửi xPaddingBytes như link, hãy nhập lại link mới."; fi
   if grep -qE 'app/dns: .*fail|failed to lookup' "$f"; then echo "  - DNS: VPS không phân giải được tên miền, kiểm tra mạng của VPS."; fi
   if grep -qE 'failed to (open|dial).*(timeout|refused|unreachable)' "$f"; then echo "  - VPS không kết nối được tới trang đích (mạng của VPS hoặc trang đích chặn)."; fi
-  if grep -qE 'upstream|connect\(\) failed' "$f"; then echo "  - nginx không chuyển được yêu cầu tới Xray (Xray dừng hoặc đang khởi động lại)."; fi
+  if grep -qE 'upstream (prematurely|timed out)|connect\(\) failed' "$f"; then echo "  - nginx không chuyển được yêu cầu tới Xray (Xray dừng hoặc đang khởi động lại)."; fi
   return 0
 }
 do_menu() {
