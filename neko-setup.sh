@@ -51,7 +51,7 @@ CF_HTTPS_PORTS=" 443 2053 2083 2087 2096 8443 "
 
 # ---- Neko Panel, agent, tự chữa, tối ưu mạng (v8) ----
 PANEL_DEFAULT="https://panel.nekovpn.org"
-SELF_URL=${NEKO_SELF_URL:-https://raw.githubusercontent.com/KevinSamaVn/neko-node/main/neko-setup.sh}
+SELF_URL=${NEKO_SELF_URL:-https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh}
 AGENT_VERSION="2.5"
 AGENT_SHA256="f0f02e1624af062e11b0d5a5b80dafb4870ee291fec708cb29e55004cf79b919"
 AGENT_ENV=${NEKO_AGENT_ENV:-/etc/neko-agent.env}
