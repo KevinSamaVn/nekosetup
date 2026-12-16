@@ -1,14 +1,14 @@
 # neko-setup v8.0
 
 Một file duy nhất để dựng node VLESS (Xray) cho Neko VPN và đưa node lên **Neko Panel**.
-Bản này gộp `neko-setup.sh` (v7.4) và `neko-node-install.sh` (v1.1.0). Sau khi chép bản mới lên GitHub, có thể xoá `neko-node-install.sh`.
+Bản này gộp `neko-setup.sh` (v7.4) và `neko-node-install.sh` (v1.1.0). Repo: https://github.com/KevinSamaVn/nekosetup (repo cũ `neko-node` không còn cần dùng).
 
 ## Cài nhanh
 
 Chạy bằng root trên VPS (Ubuntu/Debian):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/neko-node/main/neko-setup.sh) --join
+bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh) --join
 ```
 
 - **VPS trắng:** cài Xray và các cấu hình VLESS, hỏi tên VPS và **mật khẩu thêm VPS**, rồi tự đưa VPS lên panel.
