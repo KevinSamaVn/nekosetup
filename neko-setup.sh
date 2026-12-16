@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="8.0"
+VERSION="8.1"
 
 XDIR=${NEKO_XDIR:-/usr/local/etc/xray}
 CONF=$XDIR/config.json
@@ -110,7 +110,7 @@ has_cf()    { enabled cf80 || enabled cf443; }
 has_nginx() { has_cf || enabled ws || enabled xq || enabled xa; }
 kind_of()   { local s; for s in "${KEYSPEC[@]}"; do [ "${s%%:*}" = "$1" ] && { echo "${s##*:}"; return; }; done; return 0; }
 
-ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""; HEAL_MODE=""
+ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""; HEAL_MODE=""; NET_ARGS=()
 STATE=${NEKO_STATE:-/etc/neko-setup.state}
 SHARE=${NEKO_SHARE:-/usr/local/share/neko}
 IS_TTY=0; [ -t 1 ] && IS_TTY=1
@@ -157,7 +157,10 @@ Cách dùng:
   sudo bash neko-setup.sh --join              đưa VPS lên Neko Panel bằng mật khẩu tạo trên panel
                                               (VPS trắng: cài 7 cấu hình trước rồi tự đưa lên panel)
   sudo bash neko-setup.sh --heal              chữa ngay: vá lại API/thống kê Xray nếu bị ghi đè
-  sudo bash neko-setup.sh --net               tối ưu mạng theo vị trí VPS (ưu tiên khách ở Việt Nam)
+  sudo bash neko-setup.sh --net               menu tối ưu mạng: giảm ping, giảm lag, phản hồi nhanh, chống ngắt, swap
+  sudo bash neko-setup.sh --net all           bật tất cả (xem thêm: neko-net help)
+  sudo bash neko-setup.sh --update            cập nhật neko-setup (và agent) từ GitHub
+  sudo bash neko-setup.sh --clean             dọn dung lượng ổ đĩa (nhật ký cũ, gói apt đã tải)
   bash neko-setup.sh -h                       xem trợ giúp
 
 Biến môi trường cho --join: PANEL_URL, NEKO_NODE (tên hoặc auto), NEKO_PASSWORD, NEKO_TOKEN (cách cũ)
@@ -1381,7 +1384,7 @@ for k in $NE; do chk "${k%%:*}" "${k##*:}" "$(sysctl -n "${k%%:*}" 2>/dev/null |
 IFC=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
 if [ -n "$IFC" ] && command -v tc >/dev/null; then
   QD=$(tc qdisc show dev "$IFC" 2>/dev/null)
-  if grep -q 'qdisc fq ' <<< "$QD"; then ok "card mạng $IFC dùng fq (BBR đẩy gói đều)"; else bad "card mạng $IFC chưa dùng fq: chạy nekomenu > 13 > 1"; fi
+  if grep -q 'qdisc fq ' <<< "$QD"; then ok "card mạng $IFC dùng fq (BBR đẩy gói đều)"; else bad "card mạng $IFC chưa dùng fq: chạy nekomenu > 13 > 6"; fi
 fi
 if [ -f /etc/neko-agent.env ]; then
   echo "== Neko Panel"
@@ -1661,7 +1664,7 @@ do_uninstall() {
   Sẽ xoá:
     - Cấu hình Xray ($CONF) và các bản sao lưu; dừng dịch vụ xray
     - Cấu hình nginx do script tạo (site vpn, neko.conf, danh sách IP Cloudflare), trang mạo danh $DECOY
-    - Tối ưu hệ thống (sysctl, qdisc, initcwnd, RPS, giới hạn file, drop-in systemd)
+    - Tối ưu hệ thống (sysctl, qdisc, initcwnd, RPS, giới hạn file, drop-in systemd, swap do neko tạo)
     - Neko Agent và tự chữa (VPS sẽ hiện "mất kết nối" trên panel, xoá bằng nút "Xoá VPS")
     - Quy tắc ufw do script mở: $(state_get UFW_PORTS)
     - UUID/khoá ($ENVF), cấu hình đã lưu ($SAVED), link ($LINKS), nhật ký, lệnh nekomenu/neko-check/neko-diag/neko-cert/neko-uuid/neko-uninstall
@@ -1702,7 +1705,7 @@ LIST
   else
     systemctl disable xray 2>/dev/null
   fi
-  ( set +eE +o pipefail; trap - ERR; agent_uninstall >/dev/null 2>&1; net_revert >/dev/null 2>&1 ) || true
+  ( set +eE +o pipefail; trap - ERR; agent_uninstall >/dev/null 2>&1; net_revert >/dev/null 2>&1; net_swap_off >/dev/null 2>&1 ) || true
   rm -f "$HEAL_CONF" "$HEAL_LOG" "$NET_CONF" /etc/logrotate.d/xray-neko /etc/nginx/neko-cloudfront.conf "$LINKS_TSV"
   rm -f "$CONF" "$XDIR/config.new.json" "$CONF".bak-* "$ENVF".bak-*
   rm -f /etc/sysctl.d/99-neko.conf /etc/modules-load.d/neko.conf /etc/modprobe.d/neko-conntrack.conf /etc/security/limits.d/99-neko.conf \
@@ -2543,7 +2546,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 port_open() { (exec 4<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
 sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 svc_has() { systemctl cat "$1.service" >/dev/null 2>&1; }
-env_get() { [ -f "$AGENT_ENV" ] && grep -E "^$1=" "$AGENT_ENV" 2>/dev/null | head -1 | cut -d= -f2-; return 0; }
+env_get() { [ -f "$AGENT_ENV" ] || return 0; grep -m1 -E "^$1=" "$AGENT_ENV" 2>/dev/null | cut -d= -f2- || true; }
 valid_node() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; }
 valid_token() { [[ $1 =~ ^[A-Za-z0-9._~+/=:-]{6,256}$ ]]; }
 
@@ -3033,9 +3036,12 @@ do_join() {
   else j_info "Bỏ qua. Bật sau ở nekomenu > 12."; fi
 
   j_step "Tối ưu mạng theo vị trí VPS"
-  if [ -f "$NET_CONF" ]; then j_ok "Đã tối ưu trước đó (hồ sơ $(net_get PROFILE)). Đổi ở nekomenu > 13."
-  elif j_yesno "Tự tối ưu mạng theo vị trí VPS (ưu tiên khách ở Việt Nam, giảm trễ khi chơi game)?" y; then
-    net_apply_auto quiet && j_ok "Đã áp dụng hồ sơ: $(net_profile_label "$(net_get PROFILE)")" || j_warn "Chưa tối ưu được mạng." "Thử lại ở nekomenu > 13."
+  if [ -f "$NET_CONF" ]; then
+    net_load_toggles; net_apply_current >/dev/null 2>&1 || true
+    j_ok "Đã tối ưu trước đó (hồ sơ $(net_get PROFILE)), áp dụng lại. Bật/tắt từng mục ở nekomenu > 13."
+  elif j_yesno "Tự tối ưu mạng theo vị trí VPS (bật cả 4: giảm ping, giảm lag, phản hồi nhanh, chống ngắt)?" y; then
+    if net_apply_auto quiet; then j_ok "Đã áp dụng hồ sơ: $(net_profile_label "$(net_get PROFILE)")"; j_info "Bật/tắt từng mục ở nekomenu > 13."
+    else j_warn "Chưa tối ưu được mạng." "Thử lại ở nekomenu > 13."; fi
   else j_info "Bỏ qua. Tối ưu sau ở nekomenu > 13."; fi
 
   printf '\n%s════════════════════════ KẾT QUẢ ════════════════════════%s\n' "$C_B" "$C_0"
@@ -3275,8 +3281,26 @@ menu_heal() {
   return 0
 }
 
-# ------------------------------------------------------------------ TỐI ƯU MẠNG THEO VỊ TRÍ
-# Mọi hồ sơ đều tối ưu cho KHÁCH Ở VIỆT NAM; khác nhau ở khoảng cách (RTT) từ VPS về Việt Nam.
+# ------------------------------------------------------------------ TỐI ƯU MẠNG THEO VỊ TRÍ + 4 NÚT BẬT/TẮT
+# Mọi hồ sơ đều tối ưu cho KHÁCH Ở VIỆT NAM; hồ sơ khác nhau ở khoảng cách (RTT) từ VPS về Việt Nam.
+# Nền (luôn có khi đã tối ưu): BBR + fq, bộ đệm theo hồ sơ, chịu tải nhiều kết nối.
+# 4 nút bật/tắt riêng, có hiệu lực ngay, không khởi động lại Xray. Tắt = trả đúng giá trị mặc định của Linux.
+#   PING   giảm ping      : bớt trễ do hàng đợi và CPU bận trên VPS
+#   LAG    giảm lag/giật  : gói nhỏ của game/gọi video đi ngay, mất gói thì gửi lại nhanh, Xray được ưu tiên CPU
+#   FAST   phản hồi nhanh : mở trang/app nhanh (kết nối không "nguội", lượt gửi đầu lớn hơn)
+#   STABLE chống ngắt     : giữ kết nối rảnh, tránh treo do MTU, Xray không bị hệ thống tắt khi hết RAM
+NET_FEATS="PING LAG FAST STABLE"
+SWAPFILE=${NEKO_SWAPFILE:-/swapfile-neko}
+FSTAB=${NEKO_FSTAB:-/etc/fstab}
+SWAP_SYSCTL=${NEKO_SWAP_SYSCTL:-/etc/sysctl.d/98-neko-swap.conf}
+# điểm đo: máy chủ DNS của nhà mạng Việt Nam (trả lời ping ổn định)
+NET_TARGETS="Viettel|203.113.131.3 Viettel-2|203.113.188.1 VNPT/Vinaphone|203.162.4.191 FPT|210.245.24.20"
+# giá trị mặc định của Linux cho các khoá mà 4 nút điều khiển (dùng khi tắt)
+NET_DEF_PING="net.ipv4.tcp_notsent_lowat=4294967295 net.core.netdev_budget=300 net.core.rps_sock_flow_entries=0"
+NET_DEF_LAG="net.ipv4.tcp_autocorking=1 net.ipv4.tcp_thin_linear_timeouts=0 net.ipv4.udp_rmem_min=4096 net.ipv4.udp_wmem_min=4096"
+NET_DEF_FAST="net.ipv4.tcp_slow_start_after_idle=1 net.ipv4.tcp_no_metrics_save=0"
+NET_DEF_STABLE="net.ipv4.tcp_keepalive_time=7200 net.ipv4.tcp_keepalive_intvl=75 net.ipv4.tcp_keepalive_probes=9 net.ipv4.tcp_mtu_probing=0 net.ipv4.tcp_retries2=15 net.ipv4.tcp_orphan_retries=0"
+
 net_get() { [ -f "$NET_CONF" ] && grep -m1 "^$1=" "$NET_CONF" | cut -d= -f2- | tr -d '"' || true; }
 net_profile_label() {
   case $1 in
@@ -3287,6 +3311,39 @@ net_profile_label() {
     *)    printf 'chưa đặt' ;;
   esac
 }
+net_profile_short() { case $1 in vn) printf 'Việt Nam' ;; asia) printf 'gần VN' ;; east) printf 'Nhật/Hàn/TQ' ;; far) printf 'xa' ;; *) printf '?' ;; esac; }
+net_feat_label() {
+  case $1 in
+    PING)   printf 'Giảm ping' ;;
+    LAG)    printf 'Giảm lag, giật (game, gọi video)' ;;
+    FAST)   printf 'Phản hồi nhanh (mở trang, mở app)' ;;
+    STABLE) printf 'Chống ngắt, giữ kết nối lâu' ;;
+    SWAP)   printf 'Swap chống sập khi hết RAM' ;;
+  esac
+}
+net_feat_key() {   # tên gõ tay → PING/LAG/FAST/STABLE/SWAP
+  case ${1,,} in
+    ping|giam-ping) echo PING ;;
+    lag|giat|game|giam-lag) echo LAG ;;
+    fast|nhanh|phan-hoi-nhanh) echo FAST ;;
+    stable|chong-ngat|keepalive|giu-ket-noi) echo STABLE ;;
+    swap) echo SWAP ;;
+    *) return 1 ;;
+  esac
+}
+# trạng thái 4 nút (T_PING...). Chưa từng đặt: theo tham số (mặc định bật). Bản v8.0 lưu GAME: LAG theo GAME.
+net_load_toggles() {
+  local k v d=${1:-1}
+  for k in $NET_FEATS; do
+    v=$(net_get "$k")
+    if [ -z "$v" ] && [ "$k" = LAG ]; then v=$(net_get GAME); fi
+    if [ -z "$v" ] && [ -f "$NET_CONF" ]; then v=1; fi
+    [[ $v =~ ^[01]$ ]] || v=$d
+    printf -v "T_$k" '%s' "$v"
+  done
+}
+net_onoff() { if [ "$1" = 1 ]; then printf '%s' "${C_G}✔ BẬT${C_0}"; else printf '%s' "${C_D}✗ TẮT${C_0}"; fi; }
+
 net_country() {
   local c
   c=$(curl -fsS -m 6 https://ipinfo.io/country 2>/dev/null | tr -dc 'A-Z' | head -c 2 || true)
@@ -3294,12 +3351,12 @@ net_country() {
   [ ${#c} = 2 ] || c=$(curl -fsS -m 6 https://ifconfig.co/country-iso 2>/dev/null | tr -dc 'A-Z' | head -c 2 || true)
   printf '%s' "$c"
 }
-# độ trễ thấp nhất (ms) tới vài máy chủ DNS của nhà mạng Việt Nam (VNPT, Viettel, FPT); rỗng nếu không đo được
+# độ trễ thấp nhất (ms) tới máy chủ DNS của nhà mạng Việt Nam; rỗng nếu không đo được
 net_rtt_vn() {
   have ping || return 0
-  local h best="" r
-  for h in 203.162.4.191 203.113.131.3 203.113.188.1 210.245.24.20; do
-    r=$(ping -n -c 3 -i 0.3 -W 1 "$h" 2>/dev/null | awk -F'/' '/^(rtt|round-trip)/{print int($4+0.5)}' || true)
+  local t best="" r
+  for t in $NET_TARGETS; do
+    r=$(ping -n -c 3 -i 0.3 -W 1 "${t#*|}" 2>/dev/null | awk -F'/' '/^(rtt|round-trip)/{print int($4+0.5)}' || true)
     [[ $r =~ ^[0-9]+$ ]] || continue
     if [ -z "$best" ] || [ "$r" -lt "$best" ]; then best=$r; fi
   done
@@ -3316,21 +3373,23 @@ net_profile_of() {   # net_profile_of <mã nước> <rtt ms>
     if [ "$r" -lt 15 ]; then echo vn; elif [ "$r" -lt 70 ]; then echo asia; elif [ "$r" -lt 130 ]; then echo east; else echo far; fi
     return
   fi
-  [ -n "$c" ] && echo far || echo asia
+  if [ -n "$c" ]; then echo far; else echo asia; fi
 }
 net_ram_mb() { awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024; }
-net_params() {   # net_params <hồ sơ> <game 0/1> : đặt NB (bộ đệm tối đa), NCWND, NLOWAT, NCORK
-  local p=$1 g=$2 ram; ram=$(net_ram_mb)
+net_params() {   # net_params <hồ sơ> : NB (bộ đệm tối đa), NCWND (0 = mặc định), NLOWAT (rỗng = mặc định)
+  local p=$1 ram; ram=$(net_ram_mb)
   case $p in
-    vn)   NB=16; NCWND=0  ;;
+    vn)   NB=16; NCWND=16 ;;
     asia) NB=32; NCWND=20 ;;
-    east) NB=64; NCWND=32 ;;
     *)    NB=64; NCWND=32 ;;
   esac
   if [ "$ram" -lt 1500 ]; then NB=$((NB / 2)); fi
   if [ "$ram" -ge 7500 ] && [ "$NB" -lt 128 ]; then NB=$((NB * 2)); fi
   NB=$((NB * 1024 * 1024))
-  if [ "$g" = 1 ]; then NLOWAT=8192; NCORK=0; else NLOWAT=16384; NCORK=1; fi
+  [ "${T_FAST:-1}" = 1 ] || NCWND=0
+  if [ "${T_LAG:-1}" = 1 ]; then NLOWAT=8192
+  elif [ "${T_PING:-1}" = 1 ]; then NLOWAT=16384
+  else NLOWAT=""; fi
 }
 net_xray_dns() {   # máy chủ DNS cho Xray theo hồ sơ (JSON)
   case ${1:-$(net_get PROFILE)} in
@@ -3340,43 +3399,35 @@ net_xray_dns() {   # máy chủ DNS cho Xray theo hồ sơ (JSON)
   esac
 }
 net_iface() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}' || true; }
-net_write_sysctl() {   # net_write_sysctl <hồ sơ> <game>
-  local p=$1 g=$2 rps=0 ifc q
-  net_params "$p" "$g"
-  ifc=$(net_iface)
-  if [ -n "$ifc" ] && [ "$(nproc 2>/dev/null || echo 1)" -gt 1 ]; then
-    q=$(find "/sys/class/net/$ifc/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
-    [ "$q" = 1 ] && rps=1
-  fi
+net_rps_candidate() {   # card mạng chỉ có 1 hàng nhận + VPS nhiều nhân: nên chia việc cho nhiều nhân
+  local ifc q; ifc=$(net_iface)
+  [ -n "$ifc" ] && [ "$(nproc 2>/dev/null || echo 1)" -gt 1 ] || return 1
+  q=$(find "/sys/class/net/$ifc/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
+  [ "$q" = 1 ]
+}
+net_write_sysctl() {   # net_write_sysctl <hồ sơ> — dùng T_* và kết quả net_params
+  local p=$1 rps=0 g k reset=""
+  net_params "$p"
+  if [ "$T_PING" = 1 ] && net_rps_candidate; then rps=1; fi
   mkdir -p "$(dirname "$SYSCTL_FILE")"
-  cat > "$SYSCTL_FILE" << SYSEOF
-# neko-setup v$VERSION: tối ưu mạng hồ sơ "$p" (game=$g), tạo lúc $STAMP. Khách được ưu tiên: người dùng ở Việt Nam.
-# BBR + fq: đẩy dữ liệu đều (pacing), không làm đầy hàng đợi nên ít trễ khi mạng 4G/5G chập chờn
+  {
+    echo "# neko-setup v$VERSION, $STAMP: hồ sơ \"$p\" (khách ở Việt Nam). Bật/tắt từng mục: nekomenu > 13"
+    echo "# giảm ping=$T_PING  giảm lag=$T_LAG  phản hồi nhanh=$T_FAST  chống ngắt=$T_STABLE"
+    cat << SYSEOF
+
+# ===== NỀN: luôn bật khi đã tối ưu =====
+# BBR + fq: đẩy dữ liệu đều (pacing), không làm đầy hàng đợi khi mạng 4G/5G chập chờn
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_slow_start_after_idle = 0
-# 4G/5G Viettel/Vinaphone/Mobifone hay có đường đi chặn gói ICMP: tự dò lại MTU khi gói lớn bị nuốt
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_base_mss = 1024
 # bộ đệm theo khoảng cách tới Việt Nam (gấp đôi băng thông x độ trễ), giới hạn theo RAM
 net.core.rmem_max = $NB
 net.core.wmem_max = $NB
 net.ipv4.tcp_rmem = 4096 131072 $NB
 net.ipv4.tcp_wmem = 4096 65536 $NB
-# giữ ít dữ liệu chờ gửi trong socket: gói của game/web không phải xếp sau cả khối tải về
-net.ipv4.tcp_notsent_lowat = $NLOWAT
-net.ipv4.tcp_autocorking = $NCORK
-net.ipv4.tcp_fastopen = 3
-# không nhớ ngưỡng cũ của khách: mạng di động đổi liên tục, kết nối mới bắt đầu lại từ đầu cho nhanh
-net.ipv4.tcp_no_metrics_save = 1
+# chịu được nhiều khách cùng lúc giờ cao điểm (20h-23h): không từ chối kết nối mới
 net.ipv4.tcp_rfc1337 = 1
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_synack_retries = 3
-# khách đổi Wi-Fi/4G để lại kết nối chết: giải phóng sau khoảng 100 giây thay vì 15 phút
-net.ipv4.tcp_retries2 = 8
-net.ipv4.tcp_orphan_retries = 2
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 16384
 net.ipv4.tcp_max_syn_backlog = 16384
@@ -3384,9 +3435,6 @@ net.ipv4.ip_local_port_range = 10240 65535
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_max_tw_buckets = 262144
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
 fs.file-max = 2097152
 fs.nr_open = 2097152
 net.netfilter.nf_conntrack_max = 262144
@@ -3395,19 +3443,69 @@ net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
 net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 180
 SYSEOF
-  [ "$rps" = 1 ] && echo "net.core.rps_sock_flow_entries = 32768" >> "$SYSCTL_FILE"
+    if [ -n "$NLOWAT" ]; then
+      echo
+      echo "# giữ ít dữ liệu chờ gửi trong socket: gói của game/web không phải xếp sau cả khối tải về"
+      echo "net.ipv4.tcp_notsent_lowat = $NLOWAT"
+    fi
+    if [ "$T_PING" = 1 ]; then
+      echo
+      echo "# ===== 1. GIẢM PING: xử lý nhiều gói hơn mỗi lượt, không để gói nằm chờ trên VPS ====="
+      echo "net.core.netdev_budget = 600"
+      [ "$rps" = 0 ] || echo "net.core.rps_sock_flow_entries = 32768"
+    fi
+    if [ "$T_LAG" = 1 ]; then
+      echo
+      echo "# ===== 2. GIẢM LAG: gói nhỏ đi ngay; luồng ít gói (game) mất gói thì gửi lại nhanh, không chờ lâu dần ====="
+      echo "net.ipv4.tcp_autocorking = 0"
+      echo "net.ipv4.tcp_thin_linear_timeouts = 1"
+      echo "net.ipv4.udp_rmem_min = 16384"
+      echo "net.ipv4.udp_wmem_min = 16384"
+    fi
+    if [ "$T_FAST" = 1 ]; then
+      echo
+      echo "# ===== 3. PHẢN HỒI NHANH: kết nối rảnh không bị hạ tốc; không nhớ tốc độ xấu của lần trước (4G đổi trạm liên tục) ====="
+      echo "net.ipv4.tcp_slow_start_after_idle = 0"
+      echo "net.ipv4.tcp_no_metrics_save = 1"
+    fi
+    if [ "$T_STABLE" = 1 ]; then
+      echo
+      echo "# ===== 4. CHỐNG NGẮT: giữ kết nối rảnh qua NAT nhà mạng; tự dò MTU khi gói lớn bị nuốt (4G hay gặp); dọn kết nối chết ~100 giây ====="
+      echo "net.ipv4.tcp_keepalive_time = 120"
+      echo "net.ipv4.tcp_keepalive_intvl = 30"
+      echo "net.ipv4.tcp_keepalive_probes = 5"
+      echo "net.ipv4.tcp_mtu_probing = 1"
+      echo "net.ipv4.tcp_base_mss = 1024"
+      echo "net.ipv4.tcp_retries2 = 8"
+      echo "net.ipv4.tcp_orphan_retries = 2"
+    fi
+  } > "$SYSCTL_FILE"
   mkdir -p /etc/modules-load.d /etc/modprobe.d
   printf 'tcp_bbr\nnf_conntrack\n' > /etc/modules-load.d/neko.conf
   echo "options nf_conntrack hashsize=65536" > /etc/modprobe.d/neko-conntrack.conf
   modprobe tcp_bbr 2>/dev/null || true
   modprobe nf_conntrack 2>/dev/null || true
   [ -w /sys/module/nf_conntrack/parameters/hashsize ] && { echo 65536 > /sys/module/nf_conntrack/parameters/hashsize; } 2>/dev/null || true
+  # mục đang tắt: trả giá trị mặc định ngay (không cần khởi động lại VPS); tệp sysctl khác của bạn vẫn được áp dụng lại sau đó
+  [ -n "$NLOWAT" ] || reset+=" net.ipv4.tcp_notsent_lowat=4294967295"
+  [ "$T_PING" = 1 ] || reset+=" net.core.netdev_budget=300"
+  [ "$rps" = 1 ] || reset+=" net.core.rps_sock_flow_entries=0"
+  for g in LAG FAST STABLE; do
+    k=T_$g; [ "${!k}" = 1 ] || { k=NET_DEF_$g; reset+=" ${!k}"; }
+  done
+  for k in $reset; do sysctl -qw "$k" >/dev/null 2>&1 || true; done
   sysctl -e --system >/dev/null 2>&1 || true
-  NET_EXPECT="net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.ipv4.tcp_slow_start_after_idle:0 net.ipv4.tcp_mtu_probing:1 net.ipv4.tcp_notsent_lowat:$NLOWAT net.ipv4.tcp_fastopen:3 net.core.somaxconn:65535 net.core.rmem_max:$NB net.ipv4.tcp_retries2:8"
+  NET_EXPECT="net.ipv4.tcp_congestion_control:bbr net.core.default_qdisc:fq net.core.rmem_max:$NB net.core.somaxconn:65535"
+  [ -z "$NLOWAT" ] || NET_EXPECT+=" net.ipv4.tcp_notsent_lowat:$NLOWAT"
+  [ "$T_PING" = 1 ] && NET_EXPECT+=" net.core.netdev_budget:600"
+  [ "$T_LAG" = 1 ] && NET_EXPECT+=" net.ipv4.tcp_autocorking:0 net.ipv4.tcp_thin_linear_timeouts:1"
+  [ "$T_FAST" = 1 ] && NET_EXPECT+=" net.ipv4.tcp_slow_start_after_idle:0"
+  [ "$T_STABLE" = 1 ] && NET_EXPECT+=" net.ipv4.tcp_keepalive_time:120 net.ipv4.tcp_mtu_probing:1 net.ipv4.tcp_retries2:8"
   NET_RPS=$rps
+  return 0
 }
-# áp dụng những thứ sysctl không làm được: qdisc fq cho card mạng ngay (không cần khởi động lại),
-# initcwnd cho tuyến mặc định (đỡ chậm lúc mở trang khi VPS ở xa), RPS chia việc nhận gói cho nhiều nhân CPU
+# những thứ sysctl không làm được: qdisc fq cho card mạng ngay, initcwnd cho tuyến mặc định,
+# RPS chia việc nhận gói cho nhiều nhân CPU. Chạy lại mỗi lần VPS khởi động (neko-net.service).
 net_runtime() {
   local ifc cwnd rps qd line base cpus mask f
   ifc=$(net_iface); [ -n "$ifc" ] || return 0
@@ -3438,10 +3536,230 @@ net_runtime() {
       mask=$(printf '%x' $(( (1 << (cpus > 31 ? 31 : cpus)) - 1 )))
       echo "$mask" > "$f" 2>/dev/null || true
       echo 4096 > "${f%rps_cpus}rps_flow_cnt" 2>/dev/null || true
+    elif [ "${NET_RPS_RESET:-0}" = 1 ]; then
+      echo 0 > "$f" 2>/dev/null || true
+      echo 0 > "${f%rps_cpus}rps_flow_cnt" 2>/dev/null || true
     fi
   done
   return 0
 }
+# ---- ưu tiên CPU (LAG) và chống bị tắt khi hết RAM (STABLE) cho Xray/nginx: có hiệu lực ngay + giữ sau khi khởi động lại
+net_pids_of() {   # MainPID của dịch vụ + tiến trình con (worker nginx)
+  local m
+  m=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+  [[ $m =~ ^[1-9][0-9]*$ ]] || return 0
+  echo "$m"; pgrep -P "$m" 2>/dev/null || true
+}
+net_proc_tune() {   # net_proc_tune <nice|-> <oom_score_adj|-> <pid>...
+  [ $# -gt 2 ] || return 0
+  python3 -I - "$@" <<'PYEOF' 2>/dev/null || true
+import os, sys
+nice, oom = sys.argv[1], sys.argv[2]
+for pid in sys.argv[3:]:
+    try:
+        tids = os.listdir("/proc/%s/task" % pid)
+    except OSError:
+        continue
+    if nice != "-":
+        for t in tids:
+            try:
+                os.setpriority(os.PRIO_PROCESS, int(t), int(nice))
+            except OSError:
+                pass
+    if oom != "-":
+        try:
+            with open("/proc/%s/oom_score_adj" % pid, "w") as f:
+                f.write(oom)
+        except OSError:
+            pass
+PYEOF
+}
+net_dropin() {   # net_dropin <dịch vụ> <tên> <nội dung|rỗng = xoá> : trả 0 nếu có thay đổi
+  local d="$UNIT_DIR/$1.service.d" f
+  f="$d/$2.conf"
+  if [ -n "$3" ]; then
+    [ "$(cat "$f" 2>/dev/null || true)" = "$3" ] && return 1
+    mkdir -p "$d"; printf '%s\n' "$3" > "$f"; chmod 644 "$f"; return 0
+  fi
+  [ -f "$f" ] || return 1
+  rm -f "$f"; rmdir "$d" 2>/dev/null || true
+  return 0
+}
+net_procs() {
+  local ch=0 xs=$XRAY_SERVICE ng="" pids
+  if have nginx && systemctl cat nginx.service >/dev/null 2>&1; then ng=nginx; fi
+  if [ "$T_LAG" = 1 ]; then
+    if net_dropin "$xs" neko-lag "$(printf '[Service]\nNice=-5')"; then ch=1; fi
+    if [ -n "$ng" ] && net_dropin nginx neko-lag "$(printf '[Service]\nNice=-5')"; then ch=1; fi
+    pids="$(net_pids_of "$xs") $( [ -z "$ng" ] || net_pids_of nginx)"
+    # shellcheck disable=SC2086
+    net_proc_tune -5 - $pids
+  else
+    # shellcheck disable=SC2046
+    if net_dropin "$xs" neko-lag ""; then ch=1; net_proc_tune 0 - $(net_pids_of "$xs"); fi
+    # shellcheck disable=SC2046
+    if [ -n "$ng" ] && net_dropin nginx neko-lag ""; then ch=1; net_proc_tune 0 - $(net_pids_of nginx); fi
+  fi
+  if [ "$T_STABLE" = 1 ]; then
+    if net_dropin "$xs" neko-stable "$(printf '[Service]\nOOMScoreAdjust=-900\nRestart=always\nRestartSec=3\nLimitNOFILE=1048576')"; then ch=1; fi
+    if [ -n "$ng" ] && net_dropin nginx neko-stable "$(printf '[Service]\nOOMScoreAdjust=-500')"; then ch=1; fi
+    # shellcheck disable=SC2046
+    net_proc_tune - -900 $(net_pids_of "$xs")
+    # shellcheck disable=SC2046
+    [ -z "$ng" ] || net_proc_tune - -500 $(net_pids_of nginx)
+  else
+    # shellcheck disable=SC2046
+    if net_dropin "$xs" neko-stable ""; then ch=1; net_proc_tune - 0 $(net_pids_of "$xs"); fi
+    # shellcheck disable=SC2046
+    if [ -n "$ng" ] && net_dropin nginx neko-stable ""; then ch=1; net_proc_tune - 0 $(net_pids_of nginx); fi
+  fi
+  [ "$ch" = 0 ] || systemctl daemon-reload >/dev/null 2>&1 || true
+  return 0
+}
+# ---- giữ kết nối trong cấu hình Xray: connIdle (kết nối rảnh) và nhịp WebSocket (giữ kết nối qua Cloudflare/CloudFront)
+net_xray_ka() {   # net_xray_ka inspect|apply <cấu hình> : in IDLE=, WS=, WSHB=, CHANGED=
+  python3 -I - "$1" "$2" <<'PYEOF'
+import json, sys
+mode, path = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception as e:
+    print("ERR=%s" % type(e).__name__)
+    sys.exit(0)
+changed = 0
+pol = cfg.get("policy") if isinstance(cfg.get("policy"), dict) else {}
+lv = (pol.get("levels") or {}).get("0") if isinstance(pol.get("levels"), dict) else None
+idle = lv.get("connIdle") if isinstance(lv, dict) else None
+ws = [i for i in (cfg.get("inbounds") or []) if isinstance(i, dict)
+      and ((i.get("streamSettings") or {}).get("network") in ("ws", "websocket"))]
+def hb(i):
+    try:
+        return int(((i.get("streamSettings") or {}).get("wsSettings") or {}).get("heartbeatPeriod") or 0)
+    except (TypeError, ValueError):
+        return 0
+if mode == "apply":
+    if not isinstance(idle, int) or idle < 600:
+        cfg.setdefault("policy", {}).setdefault("levels", {}).setdefault("0", {})["connIdle"] = 1800
+        idle = 1800; changed = 1
+    for i in ws:
+        if hb(i) <= 0:
+            ss = i["streamSettings"]
+            if not isinstance(ss.get("wsSettings"), dict):
+                ss["wsSettings"] = {}
+            ss["wsSettings"]["heartbeatPeriod"] = 30
+            changed = 1
+    if changed:
+        with open(path + ".neko-ka.json", "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+print("IDLE=%s" % (idle if isinstance(idle, int) else ""))
+print("WS=%d" % len(ws))
+print("WSHB=%d" % sum(1 for i in ws if hb(i) > 0))
+print("CHANGED=%d" % changed)
+PYEOF
+}
+net_ka_ok() {   # 0 nếu cấu hình Xray đã giữ kết nối tốt (connIdle >= 600, mọi WS có nhịp)
+  local conf out idle ws whb
+  conf=$(xray_conf_path); [ -f "$conf" ] || return 0
+  out=$(net_xray_ka inspect "$conf" 2>/dev/null || true)
+  [[ $out != *ERR=* ]] || return 0   # không đọc được (JSON có chú thích...): không nhắc
+  idle=$(sed -n 's/^IDLE=//p' <<< "$out"); ws=$(sed -n 's/^WS=//p' <<< "$out"); whb=$(sed -n 's/^WSHB=//p' <<< "$out")
+  [[ $idle =~ ^[0-9]+$ ]] && [ "$idle" -ge 600 ] && [ "${ws:-0}" = "${whb:-0}" ]
+}
+net_ka_fix() {   # thêm connIdle 1800 + nhịp WS 30 giây vào cấu hình Xray, kiểm tra rồi khởi động lại Xray
+  local conf out
+  conf=$(xray_conf_path)
+  [ -f "$conf" ] || { echo "  Không tìm thấy cấu hình Xray"; return 1; }
+  xray_conf_is_dir && { echo "  Xray dùng nhiều tệp cấu hình (-confdir): sửa tay"; return 1; }
+  out=$(net_xray_ka apply "$conf")
+  [[ $out != *ERR=* ]] || { echo "  Không đọc được $conf (không phải JSON thuần): sửa tay"; return 1; }
+  [ "$(sed -n 's/^CHANGED=//p' <<< "$out")" = 1 ] || { rm -f "$conf.neko-ka.json"; echo "  Cấu hình Xray đã có sẵn, không cần sửa"; return 0; }
+  if ! xray_test_file "$conf.neko-ka.json"; then
+    rm -f "$conf.neko-ka.json"; echo "  ${C_R}✗${C_0} Xray không nhận cấu hình mới, giữ nguyên cấu hình cũ"; return 1
+  fi
+  cp -p "$conf" "$conf.bak-neko-net-$STAMP"
+  cat "$conf.neko-ka.json" > "$conf"; rm -f "$conf.neko-ka.json"
+  systemctl restart "$XRAY_SERVICE" 9>&- || true
+  sleep 1
+  if [ "$(systemctl is-active "$XRAY_SERVICE" 2>/dev/null || true)" = active ]; then
+    echo "  ${C_G}✔${C_0} Đã thêm giữ kết nối vào Xray (sao lưu: $conf.bak-neko-net-$STAMP)"
+  else
+    cp -p "$conf.bak-neko-net-$STAMP" "$conf"; systemctl restart "$XRAY_SERVICE" 9>&- || true
+    echo "  ${C_R}✗${C_0} Xray không chạy với cấu hình mới: đã trả lại cấu hình cũ"; return 1
+  fi
+}
+# ---- swap: VPS ít RAM hết bộ nhớ thì hệ thống tắt Xray (khách rớt hết). Swap làm chỗ dự phòng.
+net_swap_state() {   # "neko <MB>" | "other <MB>" | "none"
+  local t
+  if grep -q "^$SWAPFILE " /proc/swaps 2>/dev/null; then
+    echo "neko $(awk -v f="$SWAPFILE" '$1==f{print int($3/1024)}' /proc/swaps)"; return 0
+  fi
+  t=$(awk 'NR>1{s+=$3} END{print int(s/1024)}' /proc/swaps 2>/dev/null || echo 0)
+  if [ "${t:-0}" -gt 0 ]; then echo "other $t"; else echo none; fi
+}
+net_swap_hint() {   # "<trạng thái>  Swap chống sập khi hết RAM <ghi chú>"
+  local st ram l="Swap chống sập khi hết RAM"; st=$(net_swap_state); ram=$(net_ram_mb)
+  case $st in
+    neko*)  printf '%s  %s (%s MB)' "$(net_onoff 1)" "$l" "${st#neko }" ;;
+    other*) printf '%s  %s %s' "${C_G}✔ CÓ  ${C_0}" "$l" "${C_D}(VPS có sẵn ${st#other } MB)${C_0}" ;;
+    *) if [ "$ram" -lt 2000 ]; then printf '%s  %s %s' "$(net_onoff 0)" "$l" "${C_Y}(nên bật: RAM ${ram} MB)${C_0}"
+       else printf '%s  %s %s' "$(net_onoff 0)" "$l" "${C_D}(RAM ${ram} MB, không cần)${C_0}"; fi ;;
+  esac
+}
+net_swap_on() {
+  local st ram size free
+  st=$(net_swap_state)
+  case $st in
+    neko*)  echo "  Swap đang bật (${st#neko } MB)"; return 0 ;;
+    other*) echo "  VPS đã có swap ${st#other } MB (không do neko tạo): giữ nguyên"; return 0 ;;
+  esac
+  ram=$(net_ram_mb); size=$ram
+  [ "$size" -ge 1024 ] || size=1024
+  [ "$size" -le 2048 ] || size=2048
+  free=$(df -Pm "$(dirname "$SWAPFILE")" 2>/dev/null | awk 'NR==2{print $4}')
+  if [ "${free:-0}" -lt $((size + 2048)) ]; then
+    echo "  ${C_R}✗${C_0} Ổ đĩa còn ${free:-?} MB trống, cần ít nhất $((size + 2048)) MB để tạo swap $size MB"; return 1
+  fi
+  echo "  Đang tạo swap $size MB..."
+  local ok=0
+  if fallocate -l "${size}M" "$SWAPFILE" 2>/dev/null; then
+    chmod 600 "$SWAPFILE"
+    if mkswap "$SWAPFILE" >/dev/null 2>&1 && swapon "$SWAPFILE" 2>/dev/null; then ok=1; fi
+  fi
+  if [ "$ok" = 0 ]; then
+    rm -f "$SWAPFILE"
+    if dd if=/dev/zero of="$SWAPFILE" bs=1M count="$size" status=none 2>/dev/null; then
+      chmod 600 "$SWAPFILE"
+      if mkswap "$SWAPFILE" >/dev/null 2>&1 && swapon "$SWAPFILE" 2>/dev/null; then ok=1; fi
+    fi
+  fi
+  if [ "$ok" = 0 ]; then
+    rm -f "$SWAPFILE"
+    echo "  ${C_R}✗${C_0} VPS không cho tạo swap (thường gặp ở VPS dạng container OpenVZ/LXC)"; return 1
+  fi
+  grep -q "^$SWAPFILE " "$FSTAB" 2>/dev/null || echo "$SWAPFILE none swap sw 0 0" >> "$FSTAB"
+  printf '# neko-setup: chỉ dùng swap khi gần hết RAM\nvm.swappiness = 10\n' > "$SWAP_SYSCTL"
+  sysctl -qw vm.swappiness=10 >/dev/null 2>&1 || true
+  echo "  ${C_G}✔${C_0} Đã bật swap $size MB (chỉ dùng khi gần hết RAM, giữ sau khi khởi động lại)"
+}
+net_swap_off() {
+  local st used avail
+  st=$(net_swap_state)
+  case $st in neko*) ;; *) echo "  Không có swap do neko tạo"; return 0 ;; esac
+  used=$(awk -v f="$SWAPFILE" '$1==f{print int($4/1024)}' /proc/swaps)
+  avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+  if [ "${used:-0}" -gt 0 ] && [ "${avail:-0}" -lt $((used + 200)) ]; then
+    echo "  ${C_R}✗${C_0} Swap đang chứa ${used} MB mà RAM trống chỉ còn ${avail} MB: tắt lúc này có thể làm Xray bị tắt. Để lúc vắng khách."; return 1
+  fi
+  swapoff "$SWAPFILE" 2>/dev/null || { echo "  ${C_R}✗${C_0} Không tắt được swap"; return 1; }
+  sed -i "\|^$SWAPFILE |d" "$FSTAB" 2>/dev/null || true
+  rm -f "$SWAPFILE" "$SWAP_SYSCTL"
+  sysctl -qw vm.swappiness=60 >/dev/null 2>&1 || true
+  sysctl -e --system >/dev/null 2>&1 || true
+  echo "  Đã tắt và xoá swap của neko"
+}
+
 net_service_install() {
   [ -f "$SHARE/neko-setup.sh" ] || install_self || return 0
   cat > "$UNIT_DIR/neko-net.service" <<EOF
@@ -3461,14 +3779,18 @@ EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable neko-net.service >/dev/null 2>&1 || true
 }
-net_apply() {   # net_apply <hồ sơ> <game> <mã nước> <rtt> [hồ sơ chọn tay]
-  local p=$1 g=$2 c=${3:-} r=${4:-} man=${5:-}
-  net_write_sysctl "$p" "$g"
-  net_params "$p" "$g"
+net_apply() {   # net_apply <hồ sơ> <mã nước> <rtt> [hồ sơ chọn tay] — theo T_PING..T_STABLE hiện tại
+  local p=$1 c=${2:-} r=${3:-} man=${4:-} old_rps
+  [ -n "${T_PING:-}" ] || net_load_toggles
+  old_rps=$(net_get RPS)
+  net_write_sysctl "$p"
   mkdir -p "$(dirname "$NET_CONF")"
   cat > "$NET_CONF" << EOF
 PROFILE=$p
-GAME=$g
+PING=$T_PING
+LAG=$T_LAG
+FAST=$T_FAST
+STABLE=$T_STABLE
 COUNTRY=$c
 RTT_VN=$r
 INITCWND=$NCWND
@@ -3478,23 +3800,73 @@ APPLIED=$STAMP
 NET_EXPECT="$NET_EXPECT"
 EOF
   [ -z "$man" ] || echo "PROFILE_MANUAL=$man" >> "$NET_CONF"
+  NET_RPS_RESET=0
+  if [ "$old_rps" = 1 ] && [ "$NET_RPS" != 1 ]; then NET_RPS_RESET=1; fi
   net_runtime
+  net_procs
   net_service_install
   return 0
 }
-net_apply_auto() {   # tự nhận vị trí (giữ hồ sơ/chế độ game đã chọn tay nếu có)
-  local c r p g
+net_apply_auto() {   # tự nhận vị trí (giữ hồ sơ chọn tay và trạng thái các nút)
+  local c r p man
+  [ -n "${T_PING:-}" ] || net_load_toggles
   c=$(net_country); r=$(net_rtt_vn)
-  local man; man=$(net_get PROFILE_MANUAL)
+  man=$(net_get PROFILE_MANUAL)
   p=${man:-$(net_profile_of "$c" "$r")}
-  g=$(net_get GAME); [ -n "$g" ] || g=1
-  net_apply "$p" "$g" "$c" "$r" "$man"
+  net_apply "$p" "$c" "$r" "$man"
   [ "${1:-}" = quiet ] || net_show
   return 0
 }
+net_apply_current() {   # áp dụng lại theo hồ sơ đang lưu (sau khi bật/tắt một nút)
+  local p; p=$(net_get PROFILE)
+  if [ -z "$p" ]; then
+    echo "  Đang đo vị trí VPS và độ trễ tới Việt Nam..."
+    net_apply_auto quiet; return 0
+  fi
+  net_apply "$p" "$(net_get COUNTRY)" "$(net_get RTT_VN)" "$(net_get PROFILE_MANUAL)"
+}
+net_set() {   # net_set <PING|LAG|FAST|STABLE|SWAP> <0|1> [hỏi]
+  local k=$1 v=$2 ask=${3:-}
+  if [ "$k" = SWAP ]; then
+    if [ "$v" = 1 ]; then net_swap_on; else net_swap_off; fi
+    return
+  fi
+  net_load_toggles 0
+  printf -v "T_$k" '%s' "$v"
+  net_apply_current
+  echo "  ${C_G}✔${C_0} $(net_feat_label "$k"): $(net_onoff "$v") (có hiệu lực ngay, không cần khởi động lại Xray)"
+  if [ "$k" = STABLE ] && [ "$v" = 1 ] && ! net_ka_ok; then
+    echo "  ${C_Y}!${C_0} Cấu hình Xray chưa giữ kết nối rảnh (connIdle) hoặc WebSocket chưa có nhịp giữ kết nối."
+    if [ "$ask" = ask ]; then
+      menu_ask "  ▸ Thêm vào cấu hình Xray? Xray khởi động lại, khách rớt vài giây. Gõ y để thêm: "
+      case ${MENU_ANS,,} in y|yes) net_ka_fix || true ;; *) echo "  Bỏ qua" ;; esac
+    else
+      echo "    Thêm bằng lệnh: neko-net fix-xray (Xray khởi động lại, khách rớt vài giây)"
+    fi
+  fi
+  return 0
+}
+net_all_on() {
+  local ram st
+  net_load_toggles
+  T_PING=1; T_LAG=1; T_FAST=1; T_STABLE=1
+  net_apply_current
+  echo "  ${C_G}✔${C_0} Đã bật: giảm ping, giảm lag, phản hồi nhanh, chống ngắt"
+  ram=$(net_ram_mb); st=$(net_swap_state)
+  if [ "$st" = none ] && [ "$ram" -lt 2000 ]; then net_swap_on || true; fi
+  return 0
+}
+net_all_off() {
+  net_load_toggles
+  T_PING=0; T_LAG=0; T_FAST=0; T_STABLE=0
+  net_apply_current
+  echo "  Đã tắt 4 mục (vẫn giữ nền: BBR + fq và bộ đệm theo hồ sơ)"
+}
 net_revert() {
-  local ifc line base f
+  local ifc line base f k
   rm -f "$SYSCTL_FILE" /etc/modprobe.d/neko-conntrack.conf
+  for k in $NET_DEF_PING $NET_DEF_LAG $NET_DEF_FAST $NET_DEF_STABLE; do sysctl -qw "$k" >/dev/null 2>&1 || true; done
+  T_LAG=0; T_STABLE=0; net_procs
   systemctl disable neko-net.service >/dev/null 2>&1 || true
   rm -f "$UNIT_DIR/neko-net.service"; systemctl daemon-reload >/dev/null 2>&1 || true
   ifc=$(net_iface)
@@ -3503,58 +3875,270 @@ net_revert() {
     base=$(printf '%s' "$line" | sed -E 's/ initcwnd [0-9]+//; s/ initrwnd [0-9]+//')
     # shellcheck disable=SC2086
     [ "$base" = "$line" ] || ip route change $base 2>/dev/null || true
-    for f in /sys/class/net/"$ifc"/queues/rx-*/rps_cpus; do [ -w "$f" ] && echo 0 > "$f" 2>/dev/null; done
+    if [ "$(net_get RPS)" = 1 ]; then
+      for f in /sys/class/net/"$ifc"/queues/rx-*/rps_cpus; do [ -w "$f" ] && echo 0 > "$f" 2>/dev/null; done
+    fi
   fi
   rm -f "$NET_CONF"
+  unset T_PING T_LAG T_FAST T_STABLE
   sysctl --system >/dev/null 2>&1 || true
   return 0
 }
+net_status_line() {   # một dòng cho đầu menu
+  [ -f "$NET_CONF" ] || { printf '%s' "${C_Y}chưa tối ưu${C_0} (mục 13)"; return 0; }
+  net_load_toggles
+  local s="" k; local -A lbl=([PING]=ping [LAG]=lag [FAST]=nhanh [STABLE]="chống ngắt")
+  for k in $NET_FEATS; do
+    local v="T_$k"
+    if [ "${!v}" = 1 ]; then s+="${C_G}✔${C_0}${lbl[$k]} "; else s+="${C_D}✗${lbl[$k]}${C_0} "; fi
+  done
+  printf '%s · %s' "${C_B}$(net_profile_short "$(net_get PROFILE)")${C_0}" "$s"
+  case $(net_swap_state) in neko*) printf '%s' "· swap" ;; esac
+}
 net_show() {
   local k exp cur bad=0 ifc
-  echo "  Hồ sơ    : ${C_B}$(net_profile_label "$(net_get PROFILE)")${C_0}"
+  net_load_toggles
+  echo "  Hồ sơ    : ${C_B}$(net_profile_label "$(net_get PROFILE)")${C_0}$( [ -n "$(net_get PROFILE_MANUAL)" ] && echo " (chọn tay)" || echo " (tự nhận)")"
   echo "  Vị trí   : nước ${C_B}$(net_get COUNTRY | sed 's/^$/không rõ/')${C_0}, trễ tới nhà mạng VN ${C_B}$(net_get RTT_VN | sed 's/^$/không đo được/; s/^[0-9]*$/& ms/')${C_0}"
-  echo "  Chơi game: $( [ "$(net_get GAME)" = 1 ] && echo "${C_G}bật${C_0} (ưu tiên trễ thấp)" || echo "tắt (ưu tiên tốc độ tải)")"
-  echo "  Bộ đệm   : $(( $(net_get BUF | sed 's/^$/0/') / 1048576 )) MB, initcwnd $(net_get INITCWND | sed 's/^0$/mặc định/'), RPS $( [ "$(net_get RPS)" = 1 ] && echo bật || echo 'không cần')"
+  echo "  Nền      : BBR + fq, bộ đệm $(( $(net_get BUF | sed 's/^$/0/') / 1048576 )) MB"
   ifc=$(net_iface)
-  [ -z "$ifc" ] || echo "  Card mạng: $ifc, qdisc $(tc qdisc show dev "$ifc" root 2>/dev/null | awk '{print $2}' | head -1)"
+  [ -z "$ifc" ] || echo "  Card mạng: $ifc, qdisc $(tc qdisc show dev "$ifc" root 2>/dev/null | awk '{print $2}' | head -1), initcwnd $(net_get INITCWND | sed 's/^0$/mặc định (10)/; s/^$/mặc định (10)/'), RPS $( [ "$(net_get RPS)" = 1 ] && echo bật || echo 'không cần')"
   for k in $(net_get NET_EXPECT); do
     exp=${k##*:}; cur=$(sysctl -n "${k%%:*}" 2>/dev/null | tr -s '\t ' ' ' || true)
     if [ "$cur" != "$exp" ]; then
-      bad=1; echo "  ${C_R}✗${C_0} ${k%%:*} = ${cur:-?} (cần $exp) — bị tệp khác ghi đè: $(grep -rls "^[[:space:]]*${k%%:*}[[:space:]]*=" /etc/sysctl.conf /etc/sysctl.d 2>/dev/null | grep -v "$SYSCTL_FILE" | tr '\n' ' ')"
+      local by; by=$(grep -rls "^[[:space:]]*${k%%:*}[[:space:]]*=" /etc/sysctl.conf /etc/sysctl.d 2>/dev/null | grep -v "$SYSCTL_FILE" | tr '\n' ' ' || true)
+      bad=1; echo "  ${C_R}✗${C_0} ${k%%:*} = ${cur:-?} (cần $exp) — ${by:+bị tệp khác ghi đè: $by}${by:-kernel của VPS không nhận giá trị này}"
     fi
   done
-  [ "$bad" = 1 ] || echo "  ${C_G}✔${C_0} Các giá trị đang có hiệu lực đúng như hồ sơ"
+  [ "$bad" = 1 ] || echo "  ${C_G}✔${C_0} Các giá trị đang có hiệu lực đúng như đã chọn"
   return 0
 }
-menu_net() {
-  [ -f "$NET_CONF" ] && net_show || echo "  Chưa tối ưu mạng bằng neko-setup."
+net_explain() {
+  local ka=""
+  net_load_toggles
+  if net_ka_ok; then ka="${C_G}có${C_0}"; else ka="${C_Y}chưa có${C_0} (thêm: gõ neko-net fix-xray)"; fi
+  cat << EOF
+  ${C_B}1) Giảm ping${C_0} — $(net_onoff "$T_PING")
+     Ping chủ yếu do khoảng cách và tuyến cáp giữa khách và VPS; mục này bớt phần trễ
+     sinh ra trên chính VPS: gói không nằm chờ trong hàng đợi, VPS nhiều nhân thì chia
+     việc nhận gói cho các nhân (RPS), xử lý nhiều gói hơn mỗi lượt.
+  ${C_B}2) Giảm lag, giật${C_0} — $(net_onoff "$T_LAG")
+     Gói nhỏ của game, gọi video được gửi ngay (không gom), dữ liệu chờ gửi giữ ở mức
+     thấp; luồng ít gói như game mất gói thì gửi lại đều đặn thay vì chờ lâu dần.
+     Xray và nginx được ưu tiên CPU vừa phải (nice -5): VPS bận thì Xray vẫn chạy mượt.
+  ${C_B}3) Phản hồi nhanh${C_0} — $(net_onoff "$T_FAST")
+     Kết nối để rảnh không bị hạ tốc lúc dùng lại; lượt gửi đầu lớn hơn (initcwnd
+     $(net_get INITCWND | sed 's/^0$/mặc định/')) nên trang và app mở nhanh hơn; không nhớ tốc độ xấu của lần trước.
+  ${C_B}4) Chống ngắt, giữ kết nối lâu${C_0} — $(net_onoff "$T_STABLE")
+     Gửi gói giữ kết nối mỗi 2 phút cho kết nối rảnh (SSH, kết nối bật keepalive) để NAT nhà mạng
+     không cắt; tự dò MTU khi gói lớn bị nuốt (4G hay gặp, kết nối treo); kết nối chết
+     được dọn sau khoảng 100 giây. Xray không bị hệ thống tắt đầu tiên khi hết RAM và tự
+     chạy lại nếu bị dừng. Trong cấu hình Xray: giữ kết nối rảnh 30 phút, WebSocket gửi
+     nhịp 30 giây qua Cloudflare/CloudFront: $ka.
+  ${C_B}5) $(net_swap_hint)${C_0}
+     Chỗ dự phòng trên ổ đĩa khi RAM đầy, tránh hệ thống tắt Xray làm khách rớt hết.
+EOF
+}
+# ---- đo chất lượng tuyến về Việt Nam
+net_quality() {   # net_quality [IP thêm]
+  local t ip name d out loss av md mx rate n=0
+  if ! have ping; then
+    echo "  Đang cài lệnh ping..."
+    apt-get install -y iputils-ping >/dev/null 2>&1 || true
+    have ping || { echo "  ${C_R}✗${C_0} Không có lệnh ping (apt-get install -y iputils-ping)"; return 1; }
+  fi
+  d=$(mktemp -d)
+  for t in $NET_TARGETS ${1:+"Bạn nhập|$1"}; do
+    n=$((n + 1))
+    ( ping -n -q -c 20 -i 0.2 -W 1 "${t#*|}" > "$d/$n" 2>/dev/null || true ) &
+  done
+  echo "  Đang đo 20 gói tới mỗi nhà mạng (khoảng 5 giây)..."
+  wait
   echo
-  echo "   1) Tự nhận vị trí VPS và tối ưu"
-  echo "   2) Chọn hồ sơ bằng tay"
-  echo "   3) Bật/tắt chế độ chơi game (ưu tiên trễ thấp)"
-  echo "   4) Bỏ toàn bộ tối ưu mạng của neko-setup"
-  echo "   0) Quay lại"
-  menu_ask "  ▸ Chọn: "
-  case $MENU_ANS in
-    1) sed -i '/^PROFILE_MANUAL=/d' "$NET_CONF" 2>/dev/null || true
-       echo "  Đang đo vị trí và độ trễ tới Việt Nam..."; net_apply_auto ;;
-    2) echo "   1) $(net_profile_label vn)"; echo "   2) $(net_profile_label asia)"; echo "   3) $(net_profile_label east)"; echo "   4) $(net_profile_label far)"
-       menu_ask "  ▸ Chọn hồ sơ: "
-       local p=""; case $MENU_ANS in 1) p=vn ;; 2) p=asia ;; 3) p=east ;; 4) p=far ;; esac
-       if [ -n "$p" ]; then
-         local g; g=$(net_get GAME); g=${g:-1}
-         net_apply "$p" "$g" "$(net_get COUNTRY)" "$(net_get RTT_VN)" "$p"; net_show
-       fi ;;
-    3) local g p; g=$(net_get GAME); p=$(net_get PROFILE)
-       [ -n "$p" ] || { echo "  Hãy tối ưu (mục 1) trước"; return 0; }
-       if [ "$g" = 1 ]; then g=0; else g=1; fi
-       net_apply "$p" "$g" "$(net_get COUNTRY)" "$(net_get RTT_VN)" "$(net_get PROFILE_MANUAL)"; net_show ;;
-    4) menu_ask "  ▸ Gõ y để bỏ tối ưu mạng (một số giá trị giữ tới lần khởi động lại VPS): "
-       case ${MENU_ANS,,} in y|yes) net_revert; echo "  Đã bỏ tối ưu mạng" ;; esac ;;
-    *) ;;
+  n=0
+  for t in $NET_TARGETS ${1:+"Bạn nhập|$1"}; do
+    n=$((n + 1)); name=${t%%|*}; ip=${t#*|}; av=""; mx=""; md=""
+    out=$(cat "$d/$n" 2>/dev/null || true)
+    loss=$(grep -oE '[0-9.]+% packet loss' <<< "$out" | cut -d% -f1 | cut -d. -f1 || true)
+    read -r av mx md <<< "$(awk -F' = ' '/^(rtt|round-trip)/{split($2,a,"/"); printf "%d %d %.1f", a[2]+0.5, a[3]+0.5, a[4]}' <<< "$out")"
+    if [ -z "$av" ]; then
+      echo "  ${C_B}$name${C_0} ($ip): ${C_D}không trả lời ping${C_0}"
+      continue
+    fi
+    loss=${loss:-0}
+    if [ "$loss" -ge 5 ]; then rate="${C_R}kém (mất gói)${C_0}"
+    elif [ "$av" -le 40 ] && awk -v j="$md" 'BEGIN{exit !(j<=5)}' && [ "$loss" = 0 ]; then rate="${C_G}tốt${C_0}"
+    elif [ "$av" -le 80 ] && awk -v j="$md" 'BEGIN{exit !(j<=15)}' && [ "$loss" -lt 2 ]; then rate="${C_Y}khá${C_0}"
+    else rate="${C_Y}chậm/giật${C_0}"; fi
+    echo "  ${C_B}$name${C_0} ($ip): $rate"
+    echo "     ping $av ms, cao nhất $mx ms, giật $md ms, mất gói $loss%"
+  done
+  rm -rf "$d"
+  echo
+  echo "  ${C_D}Giật: độ dao động của ping (càng thấp chơi game càng mượt)."
+  echo "  Ping và giật ở đây do tuyến mạng VPS ↔ nhà mạng (khoảng cách, cáp quang biển), không chỉnh"
+  echo "  được bằng cài đặt trên VPS. Mobifone không có máy chủ công khai trả lời ping nên không đo.${C_0}"
+}
+net_cli() {   # neko-net <lệnh>
+  local a=${1:-} b=${2:-} k
+  case ${a,,} in
+    status|xem) if [ -f "$NET_CONF" ]; then net_show; echo; net_explain; else echo "Chưa tối ưu mạng. Chạy: neko-net all"; fi ;;
+    test|do)    if [ -n "${2:-}" ] && ! [[ $2 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then echo "IP không hợp lệ: $2"; return 1; fi
+                net_quality "${2:-}" ;;
+    all|on-all|bat-het) net_all_on ;;
+    off-all|tat-het)    net_all_off ;;
+    auto)   sed -i '/^PROFILE_MANUAL=/d' "$NET_CONF" 2>/dev/null || true; net_load_toggles; net_apply_auto ;;
+    revert|go)  net_revert; echo "Đã bỏ tối ưu mạng của neko-setup" ;;
+    fix-xray)   net_ka_fix ;;
+    *)
+      k=$(net_feat_key "$a") || { net_cli_help; return 1; }
+      case ${b,,} in
+        on|bat|1)  net_set "$k" 1 ;;
+        off|tat|0) net_set "$k" 0 ;;
+        *) net_cli_help; return 1 ;;
+      esac ;;
   esac
-  hint "Máy chủ DNS mà Xray dùng theo hồ sơ (VPS tại VN dùng DNS qua HTTPS) chỉ đổi khi cài lại cấu hình (mục 9)."
+}
+net_cli_help() {
+  cat << 'EOF'
+Cách dùng: neko-net                 mở menu tối ưu mạng
+           neko-net status          xem đang bật gì
+           neko-net all             bật tất cả (khuyên dùng)
+           neko-net off-all         tắt cả 4 mục
+           neko-net ping on|off     giảm ping
+           neko-net lag on|off      giảm lag, giật
+           neko-net fast on|off     phản hồi nhanh
+           neko-net stable on|off   chống ngắt, giữ kết nối lâu
+           neko-net swap on|off     swap chống sập khi hết RAM
+           neko-net test [IP]       đo ping, giật, mất gói về Viettel/VNPT/FPT
+           neko-net auto            tự nhận lại vị trí VPS
+           neko-net fix-xray        thêm giữ kết nối vào cấu hình Xray (nếu thiếu)
+           neko-net revert          bỏ toàn bộ tối ưu mạng
+EOF
+}
+menu_net() {
+  local ip k
+  while :; do
+    printf '\033[H\033[2J'
+    echo "${C_B}${C_C}================ TỐI ƯU MẠNG & KẾT NỐI ================${C_0}"
+    if [ -f "$NET_CONF" ]; then
+      net_load_toggles
+      echo "  Hồ sơ: ${C_B}$(net_profile_label "$(net_get PROFILE)")${C_0}"
+    else
+      T_PING=0; T_LAG=0; T_FAST=0; T_STABLE=0
+      echo "  ${C_Y}Chưa tối ưu. Chọn 6 để bật tất cả (tự nhận vị trí VPS).${C_0}"
+    fi
+    echo "${C_C}-------------------------------------------------------${C_0}"
+    echo "   1) $(net_onoff "$T_PING")  Giảm ping"
+    echo "   2) $(net_onoff "$T_LAG")  Giảm lag, giật (game, gọi video)"
+    echo "   3) $(net_onoff "$T_FAST")  Phản hồi nhanh (mở trang, mở app)"
+    echo "   4) $(net_onoff "$T_STABLE")  Chống ngắt, giữ kết nối lâu"
+    echo "   5) $(net_swap_hint)"
+    echo "   6) Bật tất cả (khuyên dùng)"
+    echo "   7) Tắt cả 4 mục 1-4 (giữ BBR + bộ đệm)"
+    echo "   8) Đổi hồ sơ vị trí VPS (tự nhận / chọn tay)"
+    echo "   9) Đo ping, giật, mất gói về Viettel / VNPT / FPT"
+    echo "  10) Xem từng mục đang làm gì + kiểm tra giá trị"
+    echo "  11) Bỏ toàn bộ tối ưu mạng (về mặc định Linux)"
+    echo "   0) Quay lại"
+    echo "${C_C}=======================================================${C_0}"
+    menu_ask "  ▸ Chọn: "
+    echo
+    case $MENU_ANS in
+      1|2|3|4)
+        local feats cur
+        read -r -a feats <<< "$NET_FEATS"
+        k=${feats[$((MENU_ANS - 1))]}; cur="T_$k"
+        if [ "${!cur}" = 1 ]; then net_set "$k" 0 ask; else net_set "$k" 1 ask; fi ;;
+      5) case $(net_swap_state) in
+           neko*) menu_ask "  ▸ Tắt và xoá swap? Gõ y để tắt: "; case ${MENU_ANS,,} in y|yes) net_swap_off || true ;; esac ;;
+           other*) echo "  VPS đã có swap riêng, neko không đụng tới" ;;
+           *) net_swap_on || true ;;
+         esac ;;
+      6) net_all_on ;;
+      7) net_all_off ;;
+      8) echo "   1) Tự nhận vị trí VPS (khuyên dùng)"
+         echo "   2) $(net_profile_label vn)"; echo "   3) $(net_profile_label asia)"
+         echo "   4) $(net_profile_label east)"; echo "   5) $(net_profile_label far)"
+         menu_ask "  ▸ Chọn: "
+         local p=""
+         case $MENU_ANS in
+           1) sed -i '/^PROFILE_MANUAL=/d' "$NET_CONF" 2>/dev/null || true
+              echo "  Đang đo vị trí và độ trễ tới Việt Nam..."; net_load_toggles; net_apply_auto ;;
+           2) p=vn ;; 3) p=asia ;; 4) p=east ;; 5) p=far ;;
+         esac
+         if [ -n "$p" ]; then
+           net_load_toggles
+           net_apply "$p" "$(net_get COUNTRY)" "$(net_get RTT_VN)" "$p"; net_show
+         fi ;;
+      9) menu_ask "  ▸ Đo thêm một IP của bạn (vd IP wifi nhà, Enter để bỏ qua): "
+         ip=$MENU_ANS
+         if [ -n "$ip" ] && ! [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then echo "  IP không hợp lệ, bỏ qua"; ip=""; fi
+         net_quality "$ip" ;;
+      10) if [ -f "$NET_CONF" ]; then net_show; echo; fi; net_explain ;;
+      11) menu_ask "  ▸ Gõ y để bỏ toàn bộ tối ưu mạng (BBR, bộ đệm giữ tới lần khởi động lại VPS): "
+          case ${MENU_ANS,,} in y|yes) net_revert; echo "  Đã bỏ tối ưu mạng (swap, nếu có, vẫn giữ: tắt ở mục 5)" ;; esac ;;
+      0|q|Q|"") return 0 ;;
+      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 11${C_0}" ;;
+    esac
+    menu_pause
+  done
+}
+
+# ------------------------------------------------------------------ CẬP NHẬT neko-setup TỪ GITHUB
+do_self_update() {
+  local t cur nv
+  mkdir -p "$SHARE"; cur=$SHARE/neko-setup.sh
+  t=$(mktemp "$SHARE/.neko-setup.XXXXXX")
+  echo "  Đang tải bản mới: $SELF_URL"
+  if ! curl -fsSL -m 90 -o "$t" "$SELF_URL"; then
+    rm -f "$t"; echo "  ${C_R}✗${C_0} Không tải được (VPS có vào được GitHub không?)"; return 1
+  fi
+  if ! bash -n "$t" 2>/dev/null || ! grep -q '^VERSION="' "$t"; then
+    rm -f "$t"; echo "  ${C_R}✗${C_0} Tệp tải về bị lỗi, giữ bản đang dùng"; return 1
+  fi
+  nv=$(grep -m1 '^VERSION="' "$t" | cut -d'"' -f2)
+  if [ -f "$cur" ] && [ "$(sha_of "$t")" = "$(sha_of "$cur")" ]; then
+    rm -f "$t"; echo "  ${C_G}✔${C_0} Đang dùng bản mới nhất (v$nv)"
+    bash "$cur" --post-update
+    return 0
+  fi
+  local had=0
+  if [ -f "$cur" ]; then cp -p "$cur" "$cur.bak"; had=1; fi
+  chmod 755 "$t"; mv -f "$t" "$cur"
+  if [ "$had" = 1 ]; then echo "  ${C_G}✔${C_0} Đã cập nhật neko-setup lên v$nv (bản cũ lưu ở $cur.bak)"
+  else echo "  ${C_G}✔${C_0} Đã cài neko-setup v$nv"; fi
+  bash "$cur" --post-update
+}
+do_post_update() {   # chạy bằng bản MỚI ngay sau khi cập nhật
+  install_commands >/dev/null 2>&1 || true
+  echo "  ${C_G}✔${C_0} Lệnh nekomenu, neko-net, neko-heal... dùng bản v$VERSION"
+  if [ -f "$AGENT_PY" ] && [ "$(sha_of "$AGENT_PY")" != "$AGENT_SHA256" ]; then
+    if agent_install_files; then
+      systemctl restart neko-agent >/dev/null 2>&1 || true
+      echo "  ${C_G}✔${C_0} Agent đã lên v$AGENT_VERSION"
+    else echo "  ${C_R}✗${C_0} Chưa cập nhật được agent"; fi
+  fi
+  if [ -f "$NET_CONF" ]; then
+    net_load_toggles
+    if net_apply_current >/dev/null 2>&1; then echo "  ${C_G}✔${C_0} Áp dụng lại tối ưu mạng (giữ các mục bạn đã bật/tắt)"; fi
+  fi
   return 0
+}
+# ------------------------------------------------------------------ DỌN DUNG LƯỢNG Ổ ĐĨA
+do_clean() {
+  local before after al
+  before=$(df -Pm / | awk 'NR==2{print $4}')
+  echo "  Ổ đĩa: còn trống ${before} MB trước khi dọn"
+  if have journalctl && journalctl --vacuum-size=100M >/dev/null 2>&1; then echo "  ${C_G}✔${C_0} Nhật ký hệ thống: giữ 100 MB gần nhất"; fi
+  if have apt-get && apt-get clean >/dev/null 2>&1; then echo "  ${C_G}✔${C_0} Xoá gói cài đặt đã tải về (apt)"; fi
+  al=$(du -m "$XLOG_DIR/access.log" 2>/dev/null | cut -f1 || true)
+  if [ -f /etc/logrotate.d/xray-neko ] && [ "${al:-0}" -ge 50 ] && have logrotate; then
+    logrotate -f /etc/logrotate.d/xray-neko >/dev/null 2>&1 && echo "  ${C_G}✔${C_0} Nén nhật ký truy cập Xray (${al} MB)"
+  fi
+  after=$(df -Pm / | awk 'NR==2{print $4}')
+  echo "  Xong: giải phóng $(( after - before > 0 ? after - before : 0 )) MB, còn trống ${after} MB"
+  echo "  ${C_D}Không xoá cấu hình, bản sao lưu hay nhật ký truy cập đang dùng.${C_0}"
 }
 
 parse_args() {
@@ -3569,7 +4153,10 @@ parse_args() {
       --join)      MODE="join" ;;
       --heal)      MODE=heal ;;
       --auto)      HEAL_MODE=auto ;;
-      --net)       MODE=net ;;
+      --net)       MODE=net; while [ $# -ge 2 ] && [[ $2 != -* ]]; do NET_ARGS+=("$2"); shift; done ;;
+      --update)    MODE=update ;;
+      --post-update) MODE=postupdate ;;
+      --clean)     MODE=clean ;;
       --net-boot)  MODE=netboot ;;
       --net-auto)  MODE=netauto ;;
       --agent-status) MODE=agentstatus ;;
@@ -3618,9 +4205,7 @@ menu_header() {
   else
     echo "  Panel  : ${C_Y}chưa đưa lên Neko Panel${C_0} (mục 11)"
   fi
-  if [ -f "$NET_CONF" ]; then
-    echo "  Mạng   : hồ sơ ${C_B}$(grep -m1 '^PROFILE=' "$NET_CONF" | cut -d= -f2)${C_0}, chơi game $( [ "$(grep -m1 '^GAME=' "$NET_CONF" | cut -d= -f2)" = 1 ] && echo bật || echo tắt)"
-  fi
+  echo "  Mạng   : $(relaxed net_status_line)"
   echo "${C_C}-----------------------------------------------------${C_0}"
   cat << MENU
   ${C_B}NODE VLESS${C_0}
@@ -3632,11 +4217,13 @@ menu_header() {
   ${C_B}NEKO PANEL${C_0}
   11) Đưa VPS lên Neko Panel (nhập mật khẩu tạo trên panel)
   12) Agent tự chữa (giữ API Xray luôn bật)
-  13) Tối ưu mạng theo vị trí VPS (ưu tiên khách Việt Nam, chơi game)
+  13) Tối ưu mạng: giảm ping, giảm lag, phản hồi nhanh, chống ngắt
   14) Tình trạng agent và kết nối panel
   15) Gỡ agent khỏi VPS này
   ${C_B}KHÁC${C_0}
-  16) Gỡ toàn bộ                         0) Thoát
+  16) Đo ping, giật về Viettel/VNPT/FPT  18) Dọn dung lượng ổ đĩa
+  17) Cập nhật nekomenu từ GitHub        19) Gỡ toàn bộ
+   0) Thoát
 MENU
   echo "${C_C}=====================================================${C_0}"
   return 0
@@ -3875,11 +4462,16 @@ do_menu() {
       14) relaxed agent_status || true ;;
       15) menu_ask "  ▸ Gỡ Neko Agent khỏi VPS này? VPS sẽ hiện 'mất kết nối' trên panel. Gõ y để gỡ: "
           case ${MENU_ANS,,} in y|yes) relaxed agent_uninstall || true ;; *) echo "  Đã huỷ" ;; esac ;;
-      16) bash "$ns" --uninstall || true
+      16) relaxed net_quality || true ;;
+      17) if bash "$ns" --update; then
+            echo; echo "  Mở lại menu bằng bản mới..."; sleep 2; exec bash "$SHARE/neko-setup.sh" --menu
+          fi ;;
+      18) relaxed do_clean || true ;;
+      19) bash "$ns" --uninstall || true
           if [ ! -f "$CONF" ] && [ ! -e "$SHARE/neko-setup.sh" ]; then echo "  Đã gỡ xong, thoát menu."; exit 0; fi ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
-      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 16${C_0}"; sleep 1; continue ;;
+      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 19${C_0}"; sleep 1; continue ;;
     esac
     menu_pause
   done
@@ -3897,7 +4489,13 @@ main() {
     menu)      do_menu;      exit 0 ;;
     join)      J_YES=$ASSUME_YES; install_commands >/dev/null 2>&1 || true; if relaxed do_join; then exit 0; else exit 1; fi ;;
     heal)      relaxed do_heal "${HEAL_MODE:-now}"; exit 0 ;;
-    net)       [ "$TTY_OK" = 1 ] || die "Cần terminal"; relaxed menu_net; exit 0 ;;
+    net)       if [ ${#NET_ARGS[@]} -gt 0 ]; then
+                 if relaxed net_cli "${NET_ARGS[@]}"; then exit 0; else exit 1; fi
+               fi
+               [ "$TTY_OK" = 1 ] || die "Cần terminal (hoặc dùng: neko-net help)"; relaxed menu_net; exit 0 ;;
+    update)    if relaxed do_self_update; then exit 0; else exit 1; fi ;;
+    postupdate) relaxed do_post_update; exit 0 ;;
+    clean)     relaxed do_clean; exit 0 ;;
     netauto)   relaxed net_apply_auto; exit 0 ;;
     netboot)   relaxed net_runtime; exit 0 ;;
     agentstatus) relaxed agent_status; exit 0 ;;

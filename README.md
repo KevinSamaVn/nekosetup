@@ -1,4 +1,4 @@
-# neko-setup v8.0
+# neko-setup v8.1
 
 Một file duy nhất để dựng node VLESS (Xray) cho Neko VPN và đưa node lên **Neko Panel**.
 Bản này gộp `neko-setup.sh` (v7.4) và `neko-node-install.sh` (v1.1.0). Repo: https://github.com/KevinSamaVn/nekosetup (repo cũ `neko-node` không còn cần dùng).
@@ -19,6 +19,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/n
 
 Lần sau chỉ cần gõ **`nekomenu`**.
 
+**Cập nhật** lên bản mới trên GitHub: `nekomenu` → 17, hoặc chạy lệnh dưới (VPS đang dùng v8.0 phải dùng lệnh này):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh) --update
+```
+
+Cập nhật giữ nguyên cấu hình Xray, khoá panel và các mục tối ưu đã bật/tắt; agent cũng được nâng cấp nếu có bản mới.
+
 Chạy tự động hoàn toàn (không hỏi gì):
 
 ```bash
@@ -36,6 +44,10 @@ Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị l�
 | Agent tự chữa | Kiểm tra mỗi phút và ngay khi `config.json` thay đổi. Cấu hình bị ghi đè mất API/thống kê/access log thì vá lại (sao lưu `.bak-neko-heal-*`, chạy `xray -test`), rồi khởi động lại Xray, tối đa 3 lần/giờ. Admin tự dừng Xray thì không đụng. Panel hiện "Tự chữa hh:mm" trên thẻ VPS |
 | Chống ghi đè | Cấu hình do neko-setup sinh ra **luôn** có API, thống kê và access log. Cài lại (mục 9) không còn làm panel báo "Xray không phản hồi" |
 | Tối ưu mạng theo vị trí | Tự nhận nước của VPS và đo độ trễ tới VNPT/Viettel/FPT, rồi chọn hồ sơ. Mọi hồ sơ đều ưu tiên khách ở Việt Nam (xem bảng dưới) |
+| 4 nút bật/tắt | Giảm ping · Giảm lag · Phản hồi nhanh · Chống ngắt. Có hiệu lực ngay, không khởi động lại Xray |
+| Swap | Tạo swap 1–2 GB cho VPS ít RAM, tránh hệ thống tắt Xray khi hết RAM |
+| Đo tuyến về VN | Ping, giật, mất gói tới Viettel, VNPT/Vinaphone, FPT (và một IP bạn nhập) |
+| Cập nhật, dọn ổ đĩa | Cập nhật từ GitHub trong menu; dọn nhật ký hệ thống và gói apt đã tải |
 | IP thật qua CloudFront | nginx lấy IP khách từ `X-Forwarded-For` của CloudFront, nên panel đếm được IP của khách dùng cấu hình CloudFront |
 | Công cụ | `neko-check` (kiểm tra mọi đường, tối ưu mạng, panel) · `neko-diag` · `neko-cert` · `neko-uuid` · `neko-join` · `neko-heal` · `neko-net` · `neko-uninstall` |
 
@@ -43,21 +55,27 @@ Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị l�
 
 | Hồ sơ | VPS ở | Bộ đệm TCP tối đa* | initcwnd | DNS của Xray |
 |---|---|---|---|---|
-| `vn` | Việt Nam | 16 MB | mặc định | DNS qua HTTPS (1.1.1.1, 8.8.8.8) |
+| `vn` | Việt Nam | 16 MB | 16 | DNS qua HTTPS (1.1.1.1, 8.8.8.8) |
 | `asia` | SG, HK, TH, MY, TW, PH, ID… | 32 MB | 20 | 1.1.1.1, 8.8.8.8 |
 | `east` | JP, KR, CN | 64 MB | 32 | 1.1.1.1, 8.8.8.8 |
 | `far` | Mỹ, Châu Âu, Úc | 64 MB | 32 | 1.1.1.1, 8.8.8.8 |
 
-\* Bộ đệm giảm một nửa khi RAM dưới 1,5 GB và gấp đôi khi RAM từ 8 GB.
+\* Bộ đệm giảm một nửa khi RAM dưới 1,5 GB và gấp đôi khi RAM từ 8 GB. initcwnd chỉ áp dụng khi bật **Phản hồi nhanh**.
 
-**Hồ sơ nào cũng có:**
-- BBR + fq, áp dụng ngay cho card mạng (không phải chờ khởi động lại VPS).
-- Dò lại MTU khi gói lớn bị mất trên 4G/5G Viettel/Vinaphone/Mobifone.
-- Giải phóng kết nối chết sau khoảng 100 giây (khách đổi Wi-Fi/4G).
-- RPS nếu card mạng chỉ có 1 hàng đợi.
-- Bảng conntrack lớn.
+**Nền (luôn có khi đã tối ưu):** BBR + fq áp dụng ngay cho card mạng, bộ đệm theo hồ sơ, chịu tải nhiều kết nối giờ cao điểm, bảng conntrack lớn.
 
-**Chế độ chơi game** (bật sẵn): giữ ít dữ liệu chờ gửi trong socket (`tcp_notsent_lowat` 8 KB, tắt autocorking), để gói của game không phải xếp sau khối dữ liệu tải về. Đổi hồ sơ hoặc tắt chế độ này ở `nekomenu` → 13.
+**4 nút bật/tắt** (`nekomenu` → 13, mặc định bật cả 4). Tắt một nút thì các giá trị của nó trở về mặc định của Linux ngay, không cần khởi động lại.
+
+| Nút | Làm gì |
+|---|---|
+| 1. Giảm ping | Bớt phần trễ sinh ra trên VPS: `tcp_notsent_lowat` 16 KB, xử lý 600 gói mỗi lượt, RPS chia việc nhận gói cho nhiều nhân CPU (khi card mạng chỉ có 1 hàng đợi) |
+| 2. Giảm lag, giật | Gói nhỏ đi ngay (tắt autocorking, `notsent_lowat` 8 KB), luồng ít gói như game mất gói thì gửi lại đều (`tcp_thin_linear_timeouts`), bộ đệm UDP tối thiểu 16 KB, Xray và nginx được ưu tiên CPU (nice -5) |
+| 3. Phản hồi nhanh | Kết nối rảnh không bị hạ tốc (`tcp_slow_start_after_idle` 0), lượt gửi đầu lớn hơn (initcwnd theo hồ sơ), không nhớ tốc độ xấu của lần trước |
+| 4. Chống ngắt | Keepalive 2 phút cho kết nối rảnh (SSH…), tự dò MTU khi gói lớn bị nuốt trên 4G, dọn kết nối chết sau khoảng 100 giây, Xray không bị hệ thống tắt khi hết RAM (`OOMScoreAdjust` -900) và tự chạy lại nếu bị dừng. Cấu hình Xray giữ kết nối rảnh 30 phút, WebSocket gửi nhịp 30 giây qua CDN (thiếu thì thêm bằng `neko-net fix-xray`) |
+
+Ping chủ yếu do khoảng cách và tuyến cáp giữa khách và VPS; các nút trên chỉ bớt phần trễ phát sinh trên VPS.
+
+Dòng lệnh: `neko-net status` · `neko-net all` · `neko-net off-all` · `neko-net lag off` · `neko-net swap on` · `neko-net test` · `neko-net help`.
 
 **Mẹo giảm ping khi chơi game:**
 - Chọn VPS gần máy chủ game: game máy chủ Việt Nam thì dùng VPS Việt Nam; game máy chủ Singapore/Hồng Kông thì dùng VPS ở đó. VPS Việt Nam đi quốc tế bị ảnh hưởng mỗi khi cáp quang biển gặp sự cố.
@@ -70,10 +88,13 @@ Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị l�
 
 11. Đưa VPS lên Neko Panel
 12. Agent tự chữa (bật / tắt / chữa ngay / nhật ký)
-13. Tối ưu mạng theo vị trí
+13. Tối ưu mạng: 4 nút bật/tắt, swap, bật tất cả, đổi hồ sơ, đo tuyến, xem chi tiết, bỏ tối ưu
 14. Tình trạng agent
 15. Gỡ agent
-16. Gỡ toàn bộ
+16. Đo ping, giật, mất gói về Viettel/VNPT/FPT
+17. Cập nhật nekomenu từ GitHub
+18. Dọn dung lượng ổ đĩa
+19. Gỡ toàn bộ
 
 ## Biến môi trường
 
@@ -88,10 +109,11 @@ Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị l�
 - Chẩn đoán (mục 8) tắt access log trong lúc chạy, làm agent không kích hoạt được UUID.
 - Lấy nhầm UUID của khách (`…@neko`) làm UUID quản trị khi thiếu `/root/neko-secrets.env`.
 - `trustedXForwardedFor` đặt `X-Real-IP` lên đầu (nginx luôn tự ghi header này), để khách không giả IP bằng `CF-Connecting-IP`.
+- v8.1: dòng "Lỗi ở dòng …" hiện ra vô cớ khi cài lại trên VPS đã có agent.
 
 ## Gỡ
 
-- `neko-uninstall`: gỡ toàn bộ, gồm cả agent, tự chữa và tối ưu mạng.
+- `neko-uninstall`: gỡ toàn bộ, gồm cả agent, tự chữa, tối ưu mạng và swap do neko tạo.
 - `nekomenu` → 15: chỉ gỡ agent.
 - Xoá VPS khỏi panel: Panel → **Xoá VPS cũ**.
 
