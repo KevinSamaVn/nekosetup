@@ -8,9 +8,9 @@ Tên trong bảng là tên mặc định hiện trong app (đổi được ở c
 
 | # | Tên mặc định | Nhóm |
 |---|--------------|------|
-| 1 | VLESS WEBSOCKET 80 ENCRYPTION CLOUDFRONT | CloudFront |
-| 2 | VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFRONT | CloudFront |
-| 3 | VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFLARE PROXY | Cloudflare Proxy (mây cam) |
+| 1 | VLESS WS 80 ENCRYPTION CLOUDFRONT | CloudFront |
+| 2 | VLESS WS 443 ENCRYPTION TLS CLOUDFRONT | CloudFront |
+| 3 | VLESS WS 443 ENCRYPTION TLS CLOUDFLARE PROXY | Cloudflare Proxy (mây cam) |
 | 4 | VLESS XHTTP 443 ENCRYPTION QUIC TLS PACKET-UP CLOUDFLARE PROXY | Cloudflare Proxy (mây cam) |
 | 5 | VLESS XHTTP 8443 ENCRYPTION TLS CLOUDFLARE PROXY | Cloudflare Proxy (mây cam) |
 | 6 | VLESS XHTTP 2443 ENCRYPTION REALITY | DNS-only (mây xám) |
@@ -18,10 +18,12 @@ Tên trong bảng là tên mặc định hiện trong app (đổi được ở c
 
 - Cả 7 cấu hình dùng **VLESS Encryption**. App phải chạy Xray-core **25.9.5 trở lên** (v2rayN, v2rayNG bản mới).
 - CloudFront (1, 2) chỉ dùng WebSocket: mỗi kết nối chỉ tính một yêu cầu, chi phí CloudFront dễ kiểm soát.
-- Cấu hình 4: app nói **HTTP/3 (QUIC)** với Cloudflare, chế độ **packet-up**, bắt buộc cổng **443**. Cloudflare nói HTTP/1.1 hoặc HTTP/2 với VPS, nên VPS **không cần mở UDP**.
-- Cấu hình 5: app nói HTTP/2, chế độ packet-up.
+- Cấu hình 4: app nói **HTTP/3 (QUIC)** với Cloudflare, chế độ **packet-up**, bắt buộc cổng **443**. Cloudflare nói HTTP/1.1 hoặc HTTP/2 với VPS, nên VPS **không cần mở UDP**. Address dùng cho cấu hình này phải thông **UDP 443**; với address chỉ thông TCP, đổi `alpn` trong app từ `h3` thành `h2` (VPS vẫn nhận).
+- Cấu hình 5: app nói HTTP/2, chế độ **auto** (app tự chọn; qua TLS sẽ là packet-up). Stream-up không dùng được ở đây vì Cloudflare chỉ cho gRPC/stream-up đi qua cổng 443. VPS nhận cấu hình này ở **cả cổng 8443 và 443**: address không thông cổng 8443 thì đổi port trong app thành 443.
 - Các cấu hình XHTTP có `xPaddingBytes` = `100-1000` ở cả server và link.
 - Cấu hình 7: path mặc định là `/`, server nhận cả path đã nhập lẫn `/`.
+
+**v7.3:** đổi tên WEBSOCKET thành WS; cấu hình 5 chuyển sang `mode=auto` và nhận thêm cổng 443; bắt tay VLESS Encryption không còn khoảng chờ ngẫu nhiên (Real delay nhanh và đều hơn); bỏ early data ở cấu hình 1 (HTTP cổng 80 không mã hoá, dễ bị thiết bị nhà mạng chặn header lớn); thêm mục chẩn đoán lỗi kết nối trong `nekomenu`. Chạy lại script rồi **gửi lại toàn bộ link mới** cho khách (link cũ vẫn chạy nhưng chậm hơn).
 
 **v7.2:** thêm menu lệnh `nekomenu`.
 
@@ -74,8 +76,9 @@ File `.conf` của bản v5, v6, v7.0 vẫn dùng được (khoá `EN_CFQ`, `CFQ
 
 | Ở đâu | Script làm gì |
 |-------|---------------|
-| Link WebSocket (1, 2, 3) | Gửi kèm dữ liệu đầu tiên lúc bắt tay (`?ed=2048`), bớt một vòng chờ mỗi khi mở kết nối mới |
-| Link XHTTP packet-up (4, 5) | Gửi dữ liệu lên mỗi 10-20 ms thay vì 30 ms mặc định, giảm trễ chiều lên khi chơi game |
+| VLESS Encryption | Bắt tay không có khoảng chờ ngẫu nhiên (padding `100-111-555`, không delay), gói bắt tay đầu luôn vừa với early data |
+| Link WebSocket (2, 3) | Gửi kèm dữ liệu đầu tiên lúc bắt tay (`?ed=2048`), bớt một vòng chờ mỗi khi mở kết nối mới. Cấu hình 1 (cổng 80) không dùng để tránh thiết bị nhà mạng chặn |
+| Link XHTTP (4, 5) | Khi chạy packet-up, gửi dữ liệu lên mỗi 10-20 ms thay vì 30 ms mặc định, giảm trễ chiều lên khi chơi game |
 | App (4) | QUIC không làm nghẽn cả kết nối khi mất một gói, hợp với mạng di động |
 | Xray, DNS | Hỏi 1.1.1.1, 8.8.8.8 và DNS hệ thống cùng lúc, lấy kết quả nhanh nhất; trả kết quả đã lưu ngay rồi cập nhật ngầm; chỉ dùng IPv4 |
 | Xray, định tuyến | Chặn QUIC (UDP 443) bên trong đường hầm để trình duyệt, YouTube dùng TCP ổn định hơn; chặn BitTorrent và IP nội bộ |
@@ -86,7 +89,7 @@ File `.conf` của bản v5, v6, v7.0 vẫn dùng được (khoá `EN_CFQ`, `CFQ
 | Kernel | BBR + fq (luồng nhỏ như game không bị luồng tải lớn chèn), bộ đệm TCP 32 MB, `tcp_notsent_lowat` giảm hàng đợi |
 | systemd | Xray và nginx tự khởi động lại sau 3 giây nếu bị dừng bất thường |
 
-Biến môi trường để tắt hoặc chỉnh: `NEKO_WS_ED=0` (tắt early data), `NEKO_BLOCK_QUIC=0` (không chặn QUIC), `NEKO_CONN_IDLE=giây`, `NEKO_VLESS_ENC=0` (tắt VLESS Encryption). Ví dụ `sudo env NEKO_WS_ED=0 bash neko-setup.sh`. Giá trị đã đặt được giữ cho các lần chạy lại và cho `neko-uuid`; muốn đổi lại thì chạy với giá trị mới.
+Biến môi trường để tắt hoặc chỉnh: `NEKO_WS_ED=0` (tắt early data), `NEKO_BLOCK_QUIC=0` (không chặn QUIC), `NEKO_CONN_IDLE=giây`, `NEKO_VLESS_ENC=0` (tắt VLESS Encryption), `NEKO_VLESS_PAD=default` (dùng padding mặc định của Xray, có khoảng chờ). Ví dụ `sudo env NEKO_WS_ED=0 bash neko-setup.sh`. Giá trị đã đặt được giữ cho các lần chạy lại và cho `neko-uuid`; muốn đổi lại thì chạy với giá trị mới.
 
 Lưu ý:
 - Qua Cloudflare, một kết nối XHTTP (cấu hình 4, 5) bị đóng nếu không có dữ liệu chiều về khoảng 100 giây; app tự mở lại. Game và video gửi dữ liệu liên tục nên không bị ảnh hưởng. Kết nối cần đứng yên rất lâu (thông báo đẩy) nên dùng WebSocket.
@@ -104,16 +107,18 @@ Gõ `nekomenu` (không cần nhớ lệnh nào khác), nhập số thứ tự r�
  5) Xem kết nối và tải
  6) Khởi động lại Xray và nginx
  7) Xem nhật ký Xray (50 dòng cuối)
- 8) Thay đổi cấu hình / cài lại
- 9) Cập nhật Xray-core lên bản mới nhất
-10) Gỡ toàn bộ
+ 8) Chẩn đoán lỗi kết nối (ghi nhật ký khi test trên app)
+ 9) Thay đổi cấu hình / cài lại
+10) Cập nhật Xray-core lên bản mới nhất
+11) Gỡ toàn bộ
  0) Thoát
 ```
 
 - Đầu menu hiện trạng thái Xray, nginx và số cấu hình đang có.
 - Mục 3 hỏi lại trước khi đổi: gõ `y` để tạo UUID ngẫu nhiên, dán UUID nếu muốn dùng UUID của bạn, Enter để huỷ.
-- Mục 9 sao lưu Xray cũ, cài bản mới, kiểm tra cấu hình và khởi động lại; nếu bản mới không chạy được thì tự trả về bản cũ.
-- Mục 10 vẫn yêu cầu gõ `XOA` để xác nhận.
+- Mục 8 bật nhật ký chi tiết của Xray, chờ bạn test Real delay / kết nối trên app, rồi tóm tắt: bao nhiêu kết nối tới được VPS, lỗi nào gặp nhiều nhất và gợi ý cách sửa. Nếu app báo timeout mà VPS không ghi nhận gì, lỗi nằm trên đường đi (address, nhà mạng, CDN) chứ không ở VPS. Nhật ký đầy đủ lưu ở `/root/neko-diag-*.txt`. Xray khởi động lại 2 lần trong lúc chẩn đoán.
+- Mục 10 sao lưu Xray cũ, cài bản mới, kiểm tra cấu hình và khởi động lại; nếu bản mới không chạy được thì tự trả về bản cũ.
+- Mục 11 vẫn yêu cầu gõ `XOA` để xác nhận.
 - Chạy bằng user thường thì `nekomenu` tự gọi `sudo`.
 - Node đang chạy bản cũ (chưa có `nekomenu`): tải bản mới rồi chạy `sudo bash neko-setup.sh --menu`. Lệnh này cài `nekomenu` và mở menu luôn, không cài lại node.
 
@@ -143,7 +148,9 @@ Sao lưu `/root/neko-secrets.env` (UUID và khoá). Không đăng link hay file 
 | Mọi link đều lỗi ngay khi kết nối | App dùng Xray-core cũ, chưa hỗ trợ VLESS Encryption |
 | Link CloudFront chậm | Origin đang để mây cam; đổi sang tên miền mây xám + HTTP only; kiểm tra Price class |
 | CloudFront 502 | Origin request policy là AllViewer, Origin path không trống, hoặc chưa bật IPv4-only |
-| Cấu hình 4 không chạy | Chưa bật HTTP/3 trên Cloudflare, host chưa mây cam, hoặc mạng chặn UDP (dùng cấu hình 3, 5) |
+| Cấu hình 4 không chạy | Chưa bật HTTP/3 trên Cloudflare, host chưa mây cam, hoặc address/mạng không thông UDP 443 (đổi `alpn` thành `h2`, hoặc dùng cấu hình 3, 5) |
+| Cấu hình 5 không chạy với address khác | Address không thông cổng 8443: đổi port trong app thành 443 |
+| Real delay lúc được lúc timeout | Chạy `nekomenu` mục 8 trong lúc test để biết lỗi nằm ở VPS hay trên đường đi |
 | WebSocket qua CDN lỗi sau khi nâng cấp | Thử xoá `?ed=2048` khỏi path trong app, hoặc cài lại với `NEKO_WS_ED=0` |
 | REALITY lỗi | Trang đích không hỗ trợ TLS 1.3/h2, address để mây cam, hoặc chưa mở cổng |
 | Test WebSocket bằng curl không ra 101 | Thêm `--http1.1` |

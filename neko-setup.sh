@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="7.2"
+VERSION="7.3"
 
 XDIR=/usr/local/etc/xray
 CONF=$XDIR/config.json
@@ -21,6 +21,8 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 
 PORT_XA=10001; PORT_XQ=10005; PORT_WS_BASE=10100
 WS_ED=${NEKO_WS_ED:-2048}
+VLESS_PAD=${NEKO_VLESS_PAD:-100-111-555}
+XA443=none
 CF_IPS_BUILTIN="173.245.48.0/20
 103.21.244.0/22
 103.22.200.0/22
@@ -63,9 +65,9 @@ CFG_IDS=(cf80 cf443 ws xq xa re tcp)
 default_name() {
   local e=" ENCRYPTION"; [ "$VLESS_ENC" = 1 ] || e=""
   case $1 in
-    cf80)  echo "VLESS WEBSOCKET ${CF80_PORT:-80}$e CLOUDFRONT" ;;
-    cf443) echo "VLESS WEBSOCKET ${CF443_PORT:-443}$e TLS CLOUDFRONT" ;;
-    ws)    echo "VLESS WEBSOCKET ${WS_PORT:-443}$e TLS CLOUDFLARE PROXY" ;;
+    cf80)  echo "VLESS WS ${CF80_PORT:-80}$e CLOUDFRONT" ;;
+    cf443) echo "VLESS WS ${CF443_PORT:-443}$e TLS CLOUDFRONT" ;;
+    ws)    echo "VLESS WS ${WS_PORT:-443}$e TLS CLOUDFLARE PROXY" ;;
     xq)    echo "VLESS XHTTP ${XQ_PORT:-443}$e QUIC TLS PACKET-UP CLOUDFLARE PROXY" ;;
     xa)    echo "VLESS XHTTP ${XA_PORT:-8443}$e TLS CLOUDFLARE PROXY" ;;
     re)    echo "VLESS XHTTP ${RE_PORT:-2443}$e REALITY" ;;
@@ -92,10 +94,11 @@ STATE=/etc/neko-setup.state
 SHARE=/usr/local/share/neko
 IS_TTY=0; [ -t 1 ] && IS_TTY=1
 WARN_FILE=""
-NEKO_TMP=(); ECHO_OFF=0; CERT_PASTED=0
+NEKO_TMP=(); ECHO_OFF=0; CERT_PASTED=0; DIAG_BAK=""
 on_exit() {
   [ "$BASHPID" = "$$" ] || return 0
   if [ "$ECHO_OFF" = 1 ]; then stty echo </dev/tty 2>/dev/null || true; fi
+  if [ -n "$DIAG_BAK" ] && [ -f "$DIAG_BAK" ]; then mv -f "$DIAG_BAK" "$CONF"; systemctl restart xray 2>/dev/null || true; fi
   local f; for f in "${NEKO_TMP[@]:-}" "$WARN_FILE"; do [ -z "$f" ] || rm -f "$f"; done
   return 0
 }
@@ -111,9 +114,9 @@ usage() {
   cat << USAGE
 neko-setup v$VERSION — cài node Xray đa giao thức (7 cấu hình VLESS) trên VPS Ubuntu/Debian
 
-  1) VLESS WEBSOCKET 80 ENCRYPTION CLOUDFRONT
-  2) VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFRONT
-  3) VLESS WEBSOCKET 443 ENCRYPTION TLS CLOUDFLARE PROXY
+  1) VLESS WS 80 ENCRYPTION CLOUDFRONT
+  2) VLESS WS 443 ENCRYPTION TLS CLOUDFRONT
+  3) VLESS WS 443 ENCRYPTION TLS CLOUDFLARE PROXY
   4) VLESS XHTTP 443 ENCRYPTION QUIC TLS PACKET-UP CLOUDFLARE PROXY
   5) VLESS XHTTP 8443 ENCRYPTION TLS CLOUDFLARE PROXY
   6) VLESS XHTTP 2443 ENCRYPTION REALITY
@@ -421,7 +424,7 @@ show_summary() {
       cf443) echo "     address=$CF443_ADDR  port=$CF443_PORT  host=$CF443_HOST  path=$CF443_PATH  sni=$CF443_SNI  origin=$CF_ORIGIN" ;;
       ws)    echo "     address=$WS_ADDR  port=$WS_PORT  host=$WS_HOST  path=$WS_PATH  sni=$WS_SNI" ;;
       xq)    echo "     address=$XQ_ADDR  port=$XQ_PORT  host=$XQ_HOST  path=$XQ_PATH  sni=$XQ_SNI  alpn=h3  mode=packet-up" ;;
-      xa)    echo "     address=$XA_ADDR  port=$XA_PORT  host=$XA_HOST  path=$XA_PATH  sni=$XA_SNI  alpn=h2  mode=packet-up" ;;
+      xa)    echo "     address=$XA_ADDR  port=$XA_PORT  host=$XA_HOST  path=$XA_PATH  sni=$XA_SNI  alpn=h2  mode=auto" ;;
       re)    echo "     address=$RE_ADDR  port=$RE_PORT  host=$RE_HOST  path=$RE_PATH  sni=$RE_SNI  target=$RE_TARGET" ;;
       tcp)   echo "     address=$TCP_ADDR  port=$TCP_PORT  host=$TCP_HOST  path=$TCP_PATH" ;;
     esac
@@ -447,6 +450,11 @@ load_config() {
     printf -v "$key" '%s' "$(normalize "$kind" "$val")"
   done < "$f"
   if [ "$legacy" = 1 ] && [ -z "$XQ_PORT" ]; then XQ_PORT=443; fi
+  local id v
+  for id in "${CFG_IDS[@]}"; do
+    v="${id^^}_NAME"
+    if [[ ${!v:-} == "VLESS WEBSOCKET "* ]]; then printf -v "$v" '%s' "VLESS WS ${!v#VLESS WEBSOCKET }"; fi
+  done
   return 0
 }
 
@@ -643,6 +651,13 @@ do_cert() {
   if [ -f "$SAVED" ]; then load_config "$SAVED"; cert_coverage_check; fi
   return 0
 }
+pad_ok() {
+  [ "$1" = default ] && return 0
+  local re='^[0-9]+-[0-9]+-[0-9]+(\.[0-9]+-[0-9]+-[0-9]+)*$' a b c
+  [[ $1 =~ $re ]] || return 1
+  IFS=- read -r a b c <<< "${1%%.*}"
+  [ "$a" -ge 100 ] && [ "$b" -ge 35 ] && [ "$c" -ge "$b" ] && [ "$c" -le 60000 ]
+}
 need_openssl() {
   command -v openssl >/dev/null && return 0
   echo "Đang cài openssl..."
@@ -658,6 +673,7 @@ load_state_defaults() {
   if [ -z "${NEKO_CONN_IDLE:-}" ]; then v=$(state_get CONN_IDLE); [ -z "$v" ] || CONN_IDLE=$v; fi
   if [ -z "${NEKO_WS_ED:-}" ]; then v=$(state_get WS_ED); [ -z "$v" ] || WS_ED=$v; fi
   if [ -z "${NEKO_BLOCK_QUIC:-}" ]; then v=$(state_get BLOCK_QUIC); [ -z "$v" ] || BLOCK_QUIC=$v; fi
+  if [ -z "${NEKO_VLESS_PAD:-}" ]; then v=$(state_get VLESS_PAD); [ -z "$v" ] || VLESS_PAD=$v; fi
   return 0
 }
 state_add_port() {
@@ -669,7 +685,13 @@ state_add_port() {
 load_secrets() {
   # shellcheck disable=SC1090
   . "$ENVF"
-  if [ "$VLESS_ENC" = 1 ]; then DEC=$ENC_DEC; ENCP=$ENC_ENC; else DEC=none; ENCP=none; fi
+  if [ "$VLESS_ENC" = 1 ]; then DEC=$(enc_pad "$ENC_DEC"); ENCP=$(enc_pad "$ENC_ENC"); else DEC=none; ENCP=none; fi
+}
+enc_pad() {
+  local IFS=. a
+  read -ra a <<< "$1"
+  if [ "${#a[@]}" -eq 4 ] && [ "$VLESS_PAD" != default ]; then printf '%s.%s.%s.%s.%s' "${a[0]}" "${a[1]}" "${a[2]}" "$VLESS_PAD" "${a[3]}"
+  else printf '%s' "$1"; fi
 }
 
 stage_check_system() {
@@ -879,6 +901,7 @@ EOF
 
   local xq_merge=0
   if enabled xq && enabled ws && [ "$XQ_PORT" = 443 ] && [ "$XQ_HOST" = "$WS_HOST" ]; then xq_merge=1; fi
+  xa443_mode
   if enabled ws; then
     echo
     echo 'server {'
@@ -890,6 +913,7 @@ EOF
     tls_lines
     ws_location "$WS_PATH"
     if [ "$xq_merge" = 1 ]; then xh_location "$XQ_PATH" xq; fi
+    if [ "$XA443" = ws ]; then xh_location "$XA_PATH" xa; fi
     srv_tail
   fi
 
@@ -902,12 +926,27 @@ EOF
     echo
     echo 'server {'
     echo "    listen $port ssl http2;"
+    if [ "$id" = xa ] && [ "$XA443" = own ]; then echo "    listen 443 ssl http2;"; fi
     echo "    server_name $host;"
     echo
     tls_lines
     xh_location "$path" "$id"
+    if [ "$id" = xq ] && [ "$XA443" = xq ]; then xh_location "$XA_PATH" xa; fi
     srv_tail
   done
+}
+xa443_mode() {
+  XA443=none
+  enabled xa && [ "$XA_PORT" != 443 ] || return 0
+  if enabled ws && [ "$XA_HOST" = "$WS_HOST" ]; then
+    if enabled xq && [ "$XQ_HOST" = "$WS_HOST" ] && [ "$XA_PATH" = "$XQ_PATH" ]; then return 0; fi
+    XA443=ws
+  elif enabled xq && [ "$XA_HOST" = "$XQ_HOST" ]; then
+    [ "$XA_PATH" = "$XQ_PATH" ] || XA443=xq
+  else
+    XA443=own
+  fi
+  return 0
 }
 
 stage_configure_nginx() {
@@ -1150,6 +1189,8 @@ write_tools() {
   enabled ws    && { ws_tests+="$WS_HOST|$WS_PATH "; ws_pub+="$WS_HOST|$WS_PORT|$WS_PATH "; dns+="$WS_HOST "; ngx_ports+="$WS_PORT "; }
   enabled xq    && { xh_tests+="xq|$XQ_HOST|$XQ_PORT|$XQ_PATH "; dns+="$XQ_HOST "; ngx_ports+="$XQ_PORT "; }
   enabled xa    && { xh_tests+="xa|$XA_HOST|$XA_PORT|$XA_PATH "; dns+="$XA_HOST "; ngx_ports+="$XA_PORT "; }
+  xa443_mode
+  if [ "$XA443" != none ]; then xh_tests+="xa|$XA_HOST|443|$XA_PATH "; fi
   enabled re    && { dns+="$RE_ADDR "; xr_ports+="$RE_PORT "; }
   enabled tcp   && { dns+="$TCP_ADDR "; xr_ports+="$TCP_PORT "; }
   has_nginx && ngx_ports="80 443 $ngx_ports"
@@ -1353,11 +1394,11 @@ stage_links() {
   [ "$TCP_PATH" = / ] || tp="&path=$(urlenc "$TCP_PATH")"
   wsp() { if [ "$WS_ED" -gt 0 ]; then urlenc "$1?ed=$WS_ED"; else urlenc "$1"; fi; }
   {
-    if enabled cf80;  then echo "vless://$UUID@$CF80_ADDR:$CF80_PORT?encryption=$ENCP&security=none&type=ws&host=$CF80_HOST&path=$(wsp "$CF80_PATH")#$(urlenc "$(cfg_name cf80)")"; fi
+    if enabled cf80;  then echo "vless://$UUID@$CF80_ADDR:$CF80_PORT?encryption=$ENCP&security=none&type=ws&host=$CF80_HOST&path=$(urlenc "$CF80_PATH")#$(urlenc "$(cfg_name cf80)")"; fi
     if enabled cf443; then echo "vless://$UUID@$CF443_ADDR:$CF443_PORT?encryption=$ENCP&security=tls&sni=$CF443_SNI&type=ws&host=$CF443_HOST&path=$(wsp "$CF443_PATH")#$(urlenc "$(cfg_name cf443)")"; fi
     if enabled ws;    then echo "vless://$UUID@$WS_ADDR:$WS_PORT?encryption=$ENCP&security=tls&sni=$WS_SNI&type=ws&host=$WS_HOST&path=$(wsp "$WS_PATH")#$(urlenc "$(cfg_name ws)")"; fi
     if enabled xq;    then echo "vless://$UUID@$XQ_ADDR:$XQ_PORT?encryption=$ENCP&security=tls&sni=$XQ_SNI&alpn=h3&type=xhttp&host=$XQ_HOST&path=$(urlenc "$XQ_PATH")&mode=packet-up&extra=$xp#$(urlenc "$(cfg_name xq)")"; fi
-    if enabled xa;    then echo "vless://$UUID@$XA_ADDR:$XA_PORT?encryption=$ENCP&security=tls&sni=$XA_SNI&alpn=h2&type=xhttp&host=$XA_HOST&path=$(urlenc "$XA_PATH")&mode=packet-up&extra=$xp#$(urlenc "$(cfg_name xa)")"; fi
+    if enabled xa;    then echo "vless://$UUID@$XA_ADDR:$XA_PORT?encryption=$ENCP&security=tls&sni=$XA_SNI&alpn=h2&type=xhttp&host=$XA_HOST&path=$(urlenc "$XA_PATH")&mode=auto&extra=$xp#$(urlenc "$(cfg_name xa)")"; fi
     if enabled re;    then echo "vless://$UUID@$RE_ADDR:$RE_PORT?encryption=$ENCP&security=reality&sni=$RE_SNI&fp=chrome&pbk=$RE_PUBLIC&sid=$RE_SID&type=xhttp&host=$RE_HOST&path=$(urlenc "$RE_PATH")&mode=auto&extra=$x#$(urlenc "$(cfg_name re)")"; fi
     if enabled tcp;   then echo "vless://$UUID@$TCP_ADDR:$TCP_PORT?encryption=$ENCP&security=none&type=tcp&headerType=http&host=$TCP_HOST$tp#$(urlenc "$(cfg_name tcp)")"; fi
   } > "$LINKS"
@@ -1425,7 +1466,7 @@ run_installation() {
   run_stage "Kiểm tra trạng thái dịch vụ và cổng"     stage_verify
   run_stage "Tạo link VLESS và hoàn tất"              stage_links
   state_set VERSION "$VERSION"; state_set VLESS_ENC "$VLESS_ENC"
-  state_set CONN_IDLE "$CONN_IDLE"; state_set WS_ED "$WS_ED"; state_set BLOCK_QUIC "$BLOCK_QUIC"
+  state_set CONN_IDLE "$CONN_IDLE"; state_set WS_ED "$WS_ED"; state_set BLOCK_QUIC "$BLOCK_QUIC"; state_set VLESS_PAD "$VLESS_PAD"
   if has_nginx; then state_cert_path; fi
   echo; echo "  ${C_G}${C_B}✔ Cài đặt hoàn tất thành công!${C_0}"
 }
@@ -1452,7 +1493,12 @@ CFGUIDE
   if enabled xq; then uniq_add proxied "$XQ_HOST"; fi
   if enabled xa; then uniq_add proxied "$XA_HOST"; fi
   [ "${#proxied[@]}" = 0 ] || echo "Cloudflare DNS : ${proxied[*]} = mây CAM (Proxied); SSL/TLS = Full (strict), bật WebSockets, tắt \"Always Use HTTPS\""
-  if enabled xq; then echo "HTTP/3 (QUIC)  : Cloudflare > Speed > Settings > Protocol Optimization > HTTP/3 = On; cổng 443. VPS KHÔNG cần mở UDP"; fi
+  if enabled xq; then
+    echo "HTTP/3 (QUIC)  : Cloudflare > Speed > Settings > Protocol Optimization > HTTP/3 = On; cổng 443. VPS KHÔNG cần mở UDP"
+    echo "                 Address của cấu hình QUIC phải thông UDP 443; address chỉ thông TCP thì đổi alpn trong app thành h2"
+  fi
+  xa443_mode
+  if [ "$XA443" != none ]; then echo "XHTTP $XA_PORT     : VPS nhận cả cổng 443 cho cấu hình này; address không thông cổng $XA_PORT thì đổi port trong app thành 443"; fi
   if enabled re; then uniq_add direct "$RE_ADDR"; fi
   if enabled tcp; then uniq_add direct "$TCP_ADDR"; fi
   [ "${#direct[@]}" = 0 ] || echo "DNS-only       : ${direct[*]} = mây XÁM (không qua proxy), REALITY/TCP không đi qua được Cloudflare/CloudFront"
@@ -1625,7 +1671,7 @@ menu_header() {
     if menu_uses_nginx; then echo "  nginx : $(menu_svc nginx)"; fi
     echo "  Link  : $n cấu hình"
   else
-    echo "  ${C_Y}VPS chưa có node do neko-setup cài. Chọn 8 để cài.${C_0}"
+    echo "  ${C_Y}VPS chưa có node do neko-setup cài. Chọn 9 để cài.${C_0}"
   fi
   echo "${C_C}---------------------------------------------------${C_0}"
   cat << MENU
@@ -1636,9 +1682,10 @@ menu_header() {
    5) Xem kết nối và tải
    6) Khởi động lại Xray và nginx
    7) Xem nhật ký Xray (50 dòng cuối)
-   8) Thay đổi cấu hình / cài lại
-   9) Cập nhật Xray-core lên bản mới nhất
-  10) Gỡ toàn bộ
+   8) Chẩn đoán lỗi kết nối (ghi nhật ký khi test trên app)
+   9) Thay đổi cấu hình / cài lại
+  10) Cập nhật Xray-core lên bản mới nhất
+  11) Gỡ toàn bộ
    0) Thoát
 MENU
   echo "${C_C}===================================================${C_0}"
@@ -1646,7 +1693,7 @@ MENU
 }
 menu_need_node() {
   [ -f "$CONF" ] && return 0
-  echo "  ${C_Y}VPS chưa có node do neko-setup cài. Chọn 8 để cài trước.${C_0}"
+  echo "  ${C_Y}VPS chưa có node do neko-setup cài. Chọn 9 để cài trước.${C_0}"
   return 1
 }
 menu_restart() {
@@ -1711,6 +1758,79 @@ menu_update_xray() {
   fi
   return 0
 }
+menu_diag() {
+  menu_need_node || return 0
+  echo "  Chẩn đoán: bật nhật ký chi tiết của Xray trong lúc bạn test trên app, rồi tóm tắt lỗi."
+  echo "  ${C_Y}Xray khởi động lại 2 lần (lúc bắt đầu và kết thúc), kết nối đang chạy bị ngắt vài giây.${C_0}"
+  menu_ask "  ▸ Gõ y để bắt đầu (Enter = huỷ): "
+  case ${MENU_ANS,,} in y|yes) ;; *) echo "  Đã huỷ"; return 0 ;; esac
+  local dlog=/var/log/xray/neko-diag.log nlog=/var/log/nginx/error.log nsize=0 u out n_ok n_err
+  out=/root/neko-diag-$(date +%Y%m%d-%H%M%S).txt
+  mkdir -p /var/log/xray
+  u=$(systemctl show -p User --value xray 2>/dev/null || true); [ -n "$u" ] || u=root
+  install -m 644 /dev/null "$dlog"; chown "$u" "$dlog" 2>/dev/null || true
+  DIAG_BAK=$CONF.bak-diag
+  cp -a "$CONF" "$DIAG_BAK"
+  if ! python3 -c 'import json,sys
+c=json.load(open(sys.argv[1])); l=c.setdefault("log",{})
+l["loglevel"]="info"; l["error"]=sys.argv[2]; l["access"]="none"
+json.dump(c,open(sys.argv[1],"w"),indent=2)' "$CONF" "$dlog" || ! xray run -test -c "$CONF" >/dev/null 2>&1; then
+    mv -f "$DIAG_BAK" "$CONF"; DIAG_BAK=""
+    echo "  ${C_R}✗${C_0} Không bật được nhật ký chi tiết, giữ nguyên cấu hình"; return 0
+  fi
+  if [ -f "$nlog" ]; then nsize=$(stat -c %s "$nlog" 2>/dev/null || echo 0); fi
+  systemctl restart xray || true
+  sleep 1
+  if [ "$(systemctl is-active xray 2>/dev/null || true)" != active ]; then
+    mv -f "$DIAG_BAK" "$CONF"; DIAG_BAK=""; systemctl restart xray || true
+    echo "  ${C_R}✗${C_0} Xray không chạy được với nhật ký chi tiết, đã trả lại cấu hình cũ"; return 0
+  fi
+  echo "  ${C_G}✔${C_0} Đã bật nhật ký chi tiết."
+  echo "  Bây giờ mở app: test Real delay 2-3 lần và thử kết nối các cấu hình bị timeout."
+  menu_ask "  ▸ Làm xong thì nhấn Enter để dừng và xem kết quả: "
+  mv -f "$DIAG_BAK" "$CONF"; DIAG_BAK=""
+  systemctl restart xray || true
+  {
+    echo "neko-diag $(date '+%F %T') - neko-setup v$VERSION - $(xray version 2>/dev/null | head -1)"
+    echo "== Xray"; cat "$dlog"
+    echo "== nginx error.log"; if [ -f "$nlog" ]; then tail -c +$((nsize + 1)) "$nlog"; fi
+  } > "$out" 2>/dev/null
+  chmod 600 "$out"; rm -f "$dlog"
+  n_ok=$(grep -c 'proxy/vless/inbound: received request' "$out" || true)
+  n_err=$(diag_errors "$out" | wc -l)
+  echo
+  echo "  Kết nối VLESS tới được VPS (bắt tay thành công): ${C_B}$n_ok${C_0}"
+  echo "  Lỗi ghi nhận trên VPS: ${C_B}$n_err${C_0}"
+  if [ "$n_err" -gt 0 ]; then
+    echo "  Các lỗi gặp nhiều nhất:"
+    diag_errors "$out" | sed -E 's/^[0-9/]+ [0-9:.]+ //; s/\[[0-9]+\] //; s/^\[(error|warn|crit|alert)\] [0-9]+#[0-9]+: \*[0-9]+ //; s/, client: .*//; s/([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?/IP/g' \
+      | cut -c1-160 | sort | uniq -c | sort -rn | head -8 | sed 's/^/   /'
+    diag_hints "$out"
+  elif [ "$n_ok" -eq 0 ]; then
+    echo "  ${C_Y}Không có yêu cầu nào tới VPS trong lúc test: các lần timeout không đi tới được VPS.${C_0}"
+    echo "  ${C_Y}Nguyên nhân nằm trên đường đi (address, nhà mạng, Cloudflare/CloudFront), không phải ở VPS.${C_0}"
+  else
+    echo "  ${C_G}Không có lỗi trên VPS.${C_0} Nếu app vẫn báo timeout, các yêu cầu đó không tới được VPS:"
+    echo "  nguyên nhân nằm trên đường đi (address, nhà mạng, Cloudflare/CloudFront), không phải ở VPS."
+  fi
+  echo "  Nhật ký đầy đủ: $out"
+  return 0
+}
+diag_errors() {
+  grep -E 'inbound: connection ends|handshake failed|replay detected|expired ticket|invalid|failed to (open|dial|lookup|read|find|handle)|app/dns: .*fail|splithttp: .*(fail|err)|\[Warning\]|\[Error\]|\[(error|crit|alert)\]' "$1" \
+    | grep -vE 'core: Xray .* started|listening|close 1006|body closed by handler|context canceled|use of closed network connection|io: read/write on closed pipe|SSL_do_handshake\(\) failed|client sent invalid' || true
+}
+diag_hints() {
+  local f=$1
+  if grep -q 'handshake failed' "$f"; then echo "  - handshake failed: app dùng link cũ/sai khoá VLESS Encryption, hoặc app có Xray-core cũ. Nhập lại link mới (mục 2)."; fi
+  if grep -q 'replay detected' "$f"; then echo "  - replay detected: dữ liệu bắt tay bị gửi lặp lại (mạng/CDN gửi lại), Xray chặn để chống tấn công."; fi
+  if grep -q 'expired ticket' "$f"; then echo "  - expired ticket: bình thường ngay sau khi Xray khởi động lại, app tự bắt tay lại."; fi
+  if grep -qiE 'invalid padding|x_padding' "$f"; then echo "  - padding: app không gửi xPaddingBytes như link, hãy nhập lại link mới."; fi
+  if grep -qE 'app/dns: .*fail|failed to lookup' "$f"; then echo "  - DNS: VPS không phân giải được tên miền, kiểm tra mạng của VPS."; fi
+  if grep -qE 'failed to (open|dial).*(timeout|refused|unreachable)' "$f"; then echo "  - VPS không kết nối được tới trang đích (mạng của VPS hoặc trang đích chặn)."; fi
+  if grep -qE 'upstream|connect\(\) failed' "$f"; then echo "  - nginx không chuyển được yêu cầu tới Xray (Xray dừng hoặc đang khởi động lại)."; fi
+  return 0
+}
 do_menu() {
   [ "$TTY_OK" = 1 ] || die "Cần terminal để dùng menu"
   local had=0 ns
@@ -1733,13 +1853,14 @@ do_menu() {
       5) if command -v neko-diag >/dev/null; then neko-diag || true; else menu_need_node || true; fi ;;
       6) menu_restart ;;
       7) if menu_need_node; then journalctl -u xray -n 50 --no-pager 2>&1 || true; fi ;;
-      8) bash "$ns" || true ;;
-      9) menu_update_xray ;;
-      10) bash "$ns" --uninstall || true
+      8) menu_diag ;;
+      9) bash "$ns" || true ;;
+      10) menu_update_xray ;;
+      11) bash "$ns" --uninstall || true
           if [ ! -f "$CONF" ] && [ ! -e "$SHARE/neko-setup.sh" ]; then echo "  Đã gỡ xong, thoát menu."; exit 0; fi ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
-      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 10${C_0}"; sleep 1; continue ;;
+      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 11${C_0}"; sleep 1; continue ;;
     esac
     menu_pause
   done
@@ -1760,6 +1881,7 @@ main() {
   [[ $VLESS_ENC =~ ^[01]$ ]] || die "NEKO_VLESS_ENC chỉ nhận 0 hoặc 1"
   [[ $CONN_IDLE =~ ^[0-9]+$ ]] && [ "$CONN_IDLE" -ge 60 ] || die "NEKO_CONN_IDLE phải là số giây, ít nhất 60"
   [[ $WS_ED =~ ^[0-9]+$ ]] && [ "$WS_ED" -le 8192 ] || die "NEKO_WS_ED phải là số từ 0 đến 8192"
+  pad_ok "$VLESS_PAD" || die "NEKO_VLESS_PAD không hợp lệ (ví dụ 100-111-555, hoặc default)"
   [[ $BLOCK_QUIC =~ ^[01]$ ]] || die "NEKO_BLOCK_QUIC chỉ nhận 0 hoặc 1"
   need_openssl
 
