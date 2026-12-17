@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="8.1"
+VERSION="8.2"
 
 XDIR=${NEKO_XDIR:-/usr/local/etc/xray}
 CONF=$XDIR/config.json
@@ -52,8 +52,8 @@ CF_HTTPS_PORTS=" 443 2053 2083 2087 2096 8443 "
 # ---- Neko Panel, agent, tự chữa, tối ưu mạng (v8) ----
 PANEL_DEFAULT="https://panel.nekovpn.org"
 SELF_URL=${NEKO_SELF_URL:-https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh}
-AGENT_VERSION="2.5"
-AGENT_SHA256="f0f02e1624af062e11b0d5a5b80dafb4870ee291fec708cb29e55004cf79b919"
+AGENT_VERSION="2.6"
+AGENT_SHA256="be367a10a7574369661a74765e7e3ead9a572fc8ac3388b5ed98a18ebdbde0ba"
 AGENT_ENV=${NEKO_AGENT_ENV:-/etc/neko-agent.env}
 AGENT_DIR=${NEKO_AGENT_DIR:-/opt/neko-agent}
 AGENT_PY=$AGENT_DIR/agent.py
@@ -110,7 +110,7 @@ has_cf()    { enabled cf80 || enabled cf443; }
 has_nginx() { has_cf || enabled ws || enabled xq || enabled xa; }
 kind_of()   { local s; for s in "${KEYSPEC[@]}"; do [ "${s%%:*}" = "$1" ] && { echo "${s##*:}"; return; }; done; return 0; }
 
-ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""; HEAL_MODE=""; NET_ARGS=()
+ASSUME_YES=0; CONFIG_FILE=""; TTY_OK=0; QUICK=1; PUBLIC_IP=""; MODE="install"; ARG_UUID=""; HEAL_MODE=""; NET_ARGS=(); IPCHECK_SEC=""
 STATE=${NEKO_STATE:-/etc/neko-setup.state}
 SHARE=${NEKO_SHARE:-/usr/local/share/neko}
 IS_TTY=0; [ -t 1 ] && IS_TTY=1
@@ -161,6 +161,7 @@ Cách dùng:
   sudo bash neko-setup.sh --net all           bật tất cả (xem thêm: neko-net help)
   sudo bash neko-setup.sh --update            cập nhật neko-setup (và agent) từ GitHub
   sudo bash neko-setup.sh --clean             dọn dung lượng ổ đĩa (nhật ký cũ, gói apt đã tải)
+  sudo bash neko-setup.sh --ip-check [giây]   kiểm tra panel có nhận đúng IP thiết bị kết nối không
   bash neko-setup.sh -h                       xem trợ giúp
 
 Biến môi trường cho --join: PANEL_URL, NEKO_NODE (tên hoặc auto), NEKO_PASSWORD, NEKO_TOKEN (cách cũ)
@@ -994,14 +995,11 @@ stage_configure_nginx() {
   [ -f /root/nginx.conf.orig ] || cp -a /etc/nginx/nginx.conf /root/nginx.conf.orig
   [ -f /etc/ssl/certs/default.crt ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=default \
     -keyout /etc/ssl/private/default.key -out /etc/ssl/certs/default.crt 2>/dev/null
-  if ! grep -qs '^set_real_ip_from' /etc/nginx/cloudflare.conf; then
-    local cfips u re_net='^[0-9a-fA-F:.]+/[0-9]+$'
-    cfips=$(for u in ips-v4 ips-v6; do curl -fsS -m 10 "https://www.cloudflare.com/$u" 2>/dev/null || true; echo; done)
-    grep -qE "$re_net" <<< "$cfips" || { echo "Không tải được danh sách IP Cloudflare, dùng danh sách có sẵn"; cfips=$CF_IPS_BUILTIN; }
-    { grep -E "$re_net" <<< "$cfips" | awk '{print "set_real_ip_from "$1";"}' || true
-      echo "real_ip_header CF-Connecting-IP;"; } > /etc/nginx/cloudflare.conf
-  fi
-  if has_cf; then cloudfront_ips; fi
+  # nginx nhận IP thật của thiết bị đi qua Cloudflare và CloudFront (panel đếm đúng thiết bị)
+  local rd; rd=$(mktemp -d)
+  echo "Cloudflare/CloudFront: $(ngx_realip_write "$rd" 2>/dev/null || true) dải IP"
+  if [ -s "$rd/realip.conf" ]; then cat "$rd/realip.conf" > "$NGX_REALIP"; cat "$rd/cfront.conf" > "$NGX_CFRONT"; fi
+  rm -rf "$rd"
   if [ ! -f "$DECOY/index.html" ]; then
     cat > "$DECOY/index.html" << 'DECOYEOF'
 <!DOCTYPE html>
@@ -1023,27 +1021,6 @@ DECOYEOF
   gen_nginx_site > /etc/nginx/sites-available/vpn
   ln -sf /etc/nginx/sites-available/vpn /etc/nginx/sites-enabled/vpn
   rm -f /etc/nginx/sites-enabled/default
-}
-
-# danh sách IP mà CloudFront (và Cloudflare, nếu origin bật mây cam) dùng để gọi về VPS
-cloudfront_ips() {
-  local f=/etc/nginx/neko-cloudfront.conf j
-  if [ -s "$f" ] && [ -z "$(find "$f" -mtime +30 2>/dev/null)" ]; then return 0; fi
-  j=$(curl -fsS -m 20 https://ip-ranges.amazonaws.com/ip-ranges.json 2>/dev/null || true)
-  { echo "# IP CloudFront (ip-ranges.json) + Cloudflare, tạo bởi neko-setup $STAMP"
-    printf '%s' "$j" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    sys.exit()
-s={"CLOUDFRONT","CLOUDFRONT_ORIGIN_FACING"}
-out={p["ip_prefix"] for p in d.get("prefixes",[]) if p.get("service") in s}|{p["ipv6_prefix"] for p in d.get("ipv6_prefixes",[]) if p.get("service") in s}
-for n in sorted(out): print("set_real_ip_from %s;" % n)' 2>/dev/null || true
-    grep -E '^set_real_ip_from' /etc/nginx/cloudflare.conf 2>/dev/null || true
-  } > "$f.tmp"
-  grep -q '^set_real_ip_from' "$f.tmp" || echo "set_real_ip_from 127.0.0.1;" >> "$f.tmp"
-  mv -f "$f.tmp" "$f"
-  return 0
 }
 
 check_reality_target() {
@@ -1421,7 +1398,7 @@ install_self() {
 install_commands() {
   install_self || true
   local c f
-  for c in "neko-uuid:--new-uuid" "neko-uninstall:--uninstall" "neko-cert:--cert" "nekomenu:--menu" "neko-join:--join" "neko-heal:--heal" "neko-net:--net"; do
+  for c in "neko-uuid:--new-uuid" "neko-uninstall:--uninstall" "neko-cert:--cert" "nekomenu:--menu" "neko-join:--join" "neko-heal:--heal" "neko-net:--net" "neko-ipcheck:--ip-check"; do
     f=/usr/local/bin/${c%%:*}
     cat > "$f" << WRAPEOF
 #!/usr/bin/env bash
@@ -1747,7 +1724,11 @@ v2.3: phân biệt kết nối thật với kiểm tra mạng (Real Delay/HTTP c
 v2.4: báo về panel băng thông thực tế và số UUID đang kết nối của TỪNG cổng (inbound) để vẽ bảng thống kê theo cấu hình.
       Cần Xray bật policy.system.statsInboundUplink/statsInboundDownlink (trình cài node tự bật).
 v2.5: báo về panel các lần "tự chữa" (neko-heal sửa lại cấu hình Xray bị mất API/thống kê); VPS đã bị xoá khỏi panel
-      (panel trả 410) thì agent tạm nghỉ 5 phút giữa các lần thử để không gọi panel liên tục."""
+      (panel trả 410) thì agent tạm nghỉ 5 phút giữa các lần thử để không gọi panel liên tục.
+v2.6: thấy MỌI thiết bị kết nối vào node: kết nối bằng UUID không do panel tạo (UUID quản trị trong link của nekomenu)
+      cũng được báo lên panel (mục riêng, không tính vào khách); báo cấu hình (inbound) mà từng IP dùng và nguồn IP
+      theo từng cấu hình (IP thật / IP của CDN / nội bộ) để panel chỉ ra cấu hình nào chưa nhận được IP thật;
+      chẩn đoán (--diag) gom theo cấu hình, che bớt IP."""
 import os, sys, re, json, time, bisect, ipaddress, subprocess, tempfile, urllib.request, urllib.error
 
 PANEL_URL = os.environ.get("PANEL_URL", "").rstrip("/")
@@ -1764,7 +1745,7 @@ DRY = "--dry" in sys.argv
 CDN_CACHE = os.environ.get("CDN_CACHE", "/var/lib/neko-agent/cdn.json")
 CDN_REFRESH = 86400   # tải lại danh sách IP CDN mỗi ngày
 SELF_REFRESH = 3600   # dò lại IP công khai của chính node mỗi giờ
-VERSION = "2.5"
+VERSION = "2.6"
 HEAL_STATE = os.environ.get("HEAL_STATE", "/var/lib/neko-agent/heal.json")
 gone_until = 0   # panel báo VPS đã bị xoá (410): nghỉ tới thời điểm này
 
@@ -1788,7 +1769,7 @@ CF_DEFAULT = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4
 
 # Chỉ quản lý các UUID do panel tạo (email dạng 8 ký tự hex + @neko). UUID cũ khác sẽ không bị đụng tới.
 MANAGED = re.compile(r"^[0-9a-f]{8}@neko$")
-LINE = re.compile(r"from (\S+) accepted (\S+)(?: \[([^\]]*)\])?.*?email: (\S+)")
+LINE = re.compile(r"from (\S+) accepted (\S+)(?: \[([^\]]*)\])?(?:.*?email: (\S+))?")
 STAT = re.compile(r"^user>>>(.+?)>>>traffic>>>(uplink|downlink)$")
 INB = re.compile(r"^inbound>>>(.+?)>>>traffic>>>(uplink|downlink)$")
 
@@ -1797,6 +1778,10 @@ pending_ips = {}     # email -> {ip: [kết nối thật, kết nối kiểm tra
 pending_act = set()  # email có kết nối thật nhưng IP là của CDN/nội bộ (không đếm được IP)
 pending_inb = {}     # tag inbound -> {"up": n, "down": n}: băng thông thực tế của từng cổng, giữ lại tới khi gửi thành công
 pending_conn = {}    # tag inbound -> {email}: UUID có kết nối thật (không phải kiểm tra mạng) qua cổng đó
+pending_via = {}     # email -> {ip: {tag: số kết nối}}: cấu hình mà thiết bị dùng
+pending_other = {}   # ip -> {"n", "tag", "who"}: thiết bị dùng UUID không do panel tạo (UUID quản trị...)
+pending_src = {}     # tag -> {"ok","cdn","local","infra"}: Xray thấy IP gì ở cổng này (chỉ kết nối thật)
+known_tags = set()   # tag các inbound VLESS (đọc từ cấu hình Xray ở vòng trước)
 inb_ok = False       # lần hỏi statsquery gần nhất có thấy bộ đếm của inbound không (policy.system.statsInbound*)
 self_ips = []        # IP công khai của chính node
 self_at = 0
@@ -1975,13 +1960,11 @@ def is_probe(host, port):
 
 
 def parse_line(line):
-    """Dòng access log -> (ip khách, đích, cổng, tag inbound, email) hoặc None."""
+    """Dòng access log -> (ip khách, đích, cổng, tag inbound, email hoặc "") hoặc None."""
     m = LINE.search(line)
     if not m:
         return None
-    ip, dest, tag, email = m.group(1), m.group(2), m.group(3) or "", m.group(4)
-    if not MANAGED.match(email):
-        return None
+    ip, dest, tag, email = m.group(1), m.group(2), m.group(3) or "", m.group(4) or ""
     for pre in ("tcp:", "udp:"):
         if ip.startswith(pre):
             ip = ip[len(pre):]
@@ -2013,12 +1996,30 @@ def read_log():
         if not r:
             continue
         ip, host, port, tag, email = r
+        if tag == "api" or (known_tags and tag and tag not in known_tags):
+            continue                        # lệnh API của chính agent, hoặc cổng không phải VLESS
+        managed = bool(MANAGED.match(email))
+        if not managed and not known_tags:
+            continue                        # chưa đọc được cấu hình: chưa phân biệt được dòng nào là VLESS
         probe = is_probe(host, port)
-        if tag and not probe:               # UUID này đang dùng cổng này (kể cả khi đi qua CDN, không biết IP khách)
-            pending_conn.setdefault(tag, set()).add(email)
         k = ip_kind(ip)
         if k is None:
             continue
+        if tag and not probe:
+            s = pending_src.setdefault(tag, {"ok": 0, "cdn": 0, "local": 0, "infra": 0})
+            s[k] = s.get(k, 0) + 1
+        if not managed:                     # UUID không do panel tạo (vd UUID quản trị): chỉ báo để admin thấy
+            if k == "ok" and not probe:
+                o = pending_other.get(ip)
+                if o is None:
+                    if len(pending_other) >= 300:
+                        continue
+                    o = pending_other[ip] = {"n": 0, "tag": tag, "who": email[:40]}
+                o["n"] += 1
+                o["tag"] = tag or o["tag"]
+            continue
+        if tag and not probe:               # UUID này đang dùng cổng này (kể cả khi đi qua CDN, không biết IP khách)
+            pending_conn.setdefault(tag, set()).add(email)
         if k != "ok":                       # IP của CDN/nội bộ/node: không đếm IP, nhưng kết nối thật vẫn là khách đang dùng
             skipped[k] += 1
             if not probe:
@@ -2027,6 +2028,9 @@ def read_log():
         if probe:
             skipped["probe"] += 1
         pending_ips.setdefault(email, {}).setdefault(ip, [0, 0])[1 if probe else 0] += 1
+        if tag and not probe:
+            t = pending_via.setdefault(email, {}).setdefault(ip, {})
+            t[tag] = t.get(tag, 0) + 1
 
 
 def read_stats():
@@ -2114,7 +2118,9 @@ def sync(tags):
                "xray_ok": xray_ok, "mem": mem, "load": load,
                "cdn": skipped["cdn"], "local": skipped["local"], "ver": VERSION, "inb": inb_ok,
                "inb_usage": {t: v for t, v in pending_inb.items() if not tags or t in tags},
-               "conn": {t: sorted(v) for t, v in pending_conn.items() if not tags or t in tags}}
+               "conn": {t: sorted(v) for t, v in pending_conn.items() if not tags or t in tags},
+               "via": {e: {ip: max(d, key=d.get) for ip, d in m.items() if d} for e, m in pending_via.items()},
+               "other": pending_other, "src": pending_src}
     if self_ips:
         payload["self_ips"] = self_ips
     hi = heal_info()
@@ -2141,6 +2147,9 @@ def sync(tags):
     if tags:                         # nếu chưa đọc được danh sách cổng thì giữ lại, gửi ở lần sau
         pending_inb.clear()
     pending_conn.clear()
+    pending_via.clear()
+    pending_other.clear()
+    pending_src.clear()
     if skipped["cdn"] or skipped["local"]:
         log("bo qua IP khong phai cua khach: CDN=%d, noi bo=%d (kiem tra nginx co chuyen IP that cho Xray)" % (skipped["cdn"], skipped["local"]))
     if skipped["infra"] or skipped["probe"]:
@@ -2211,11 +2220,14 @@ def remove_users(tag, emails):
 def cycle():
     if time.time() < gone_until:
         return
+    global known_tags
     load_cdn()
     detect_self_ips()
+    ibs = inbounds()
+    if ibs:
+        known_tags = set(ibs)
     read_log()
     read_stats()
-    ibs = inbounds()
     res = sync(list(ibs) if ibs else [])     # đúng thứ tự trong file cấu hình Xray
     if res is None:
         return                      # panel không liên lạc được: giữ nguyên, không gỡ gì
@@ -2238,10 +2250,42 @@ def cycle():
             remove_users(tag, rem)
 
 
+def mask_ip(ip):
+    """Che bớt IP khi in ra màn hình (ảnh chụp gửi người khác không lộ IP khách): 113.161.*.25, 2402:800:*:*:1a2b."""
+    if ":" in ip:
+        p = ip.split(":")
+        return ":".join(p[:2]) + ":*:" + p[-1] if len(p) > 3 else ip
+    p = ip.split(".")
+    return "%s.%s.*.%s" % (p[0], p[1], p[3]) if len(p) == 4 else ip
+
+
+def tag_names():
+    """tag -> tên cấu hình, đọc từ tệp link của neko-setup (tag<TAB>tên<TAB>link)."""
+    names = {}
+    for path in (os.environ.get("LINKS_TSV", ""), "/root/neko-links.tsv"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    p = line.rstrip("\n").split("\t")
+                    if len(p) >= 2 and p[0] and p[1]:
+                        names.setdefault(p[0], [])
+                        if p[1] not in names[p[0]]:
+                            names[p[0]].append(p[1])
+        except OSError:
+            continue
+        if names:
+            break
+    return {t: " + ".join(v) for t, v in names.items()}
+
+
 def diag(seconds):
-    """Chẩn đoán IP: theo dõi access log trong N giây (trong lúc bạn bấm Real Delay/Ping trên điện thoại), rồi in bảng
-    từng IP đã xuất hiện, agent phân loại nó là gì và có được tính là thiết bị của khách hay không."""
+    """Kiểm tra IP thiết bị: theo dõi access log N giây trong lúc bạn dùng VPN trên điện thoại, rồi cho biết
+    từng cấu hình có nhận được IP thật của thiết bị không, và thiết bị nào được panel tính."""
     from collections import Counter
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     load_cdn()
     detect_self_ips()
     if PANEL_URL and TOKEN:      # lấy danh sách IP các node khác từ panel (không bắt buộc)
@@ -2251,77 +2295,99 @@ def diag(seconds):
             with urllib.request.urlopen(req, timeout=15) as r:
                 set_infra(json.loads(r.read().decode()).get("infra_ips"))
         except Exception as e:
-            print("(khong lay duoc danh sach IP node tu panel: %s)" % e)
-    if not infra_tbl[4][0] and not infra_tbl[6][0]:      # không có panel: ít nhất cũng loại IP của chính node này
+            print("(không lấy được danh sách IP các node từ panel: %s)" % e)
+    if not infra_tbl[4][0] and not infra_tbl[6][0]:
         set_infra(self_ips)
-    print("=== Neko Agent v%s: chan doan IP, theo doi %d giay ===" % (VERSION, seconds))
-    print("Node: %s | access log: %s" % (NODE, LOG))
-    print("IP cong khai cua node:", ", ".join(self_ips) or "(khong do duoc)")
-    print(">>> BAY GIO hay bam tren dien thoai: 'Kiem tra do tre thuc (HTTP)' tat ca server, roi 'Ping tat ca'. <<<\n")
+    ibs = inbounds() or {}
+    names = tag_names()
+    print("=== Kiểm tra IP thiết bị (agent v%s), theo dõi %d giây ===" % (VERSION, seconds))
+    print(">>> Ngay bây giờ: bật VPN trên điện thoại, mở vài trang web (YouTube, Facebook...).")
+    print(">>> Muốn kiểm tra nhiều cấu hình thì đổi qua từng cấu hình, mỗi cấu hình dùng khoảng 10 giây.\n")
     try:
         f = open(LOG, "r", errors="ignore")
     except OSError as e:
-        sys.exit("Khong mo duoc access log %s: %s" % (LOG, e))
+        sys.exit("Không mở được access log %s: %s" % (LOG, e))
     f.seek(0, 2)
-    rows = {}
-    total = 0
+    by_tag, devs = {}, {}
     end = time.time() + seconds
+    nxt = time.time() + 10
     while time.time() < end:
         line = f.readline()
         if not line:
-            time.sleep(0.4)
+            time.sleep(0.3)
+            if time.time() >= nxt:
+                nxt += 10
+                n = sum(sum(v.values()) for v in by_tag.values())
+                print("  ... còn %d giây, đã thấy %d kết nối" % (max(0, int(end - time.time())), n), flush=True)
             continue
         r = parse_line(line)
         if not r:
             continue
         ip, host, port, tag, email = r
+        if tag == "api" or (ibs and tag and tag not in ibs):
+            continue
         k = ip_kind(ip)
         if k is None:
             continue
-        total += 1
-        d = rows.setdefault(ip, {"kind": k, "real": 0, "probe": 0, "tags": Counter(), "dest": Counter(), "users": set()})
-        d["probe" if is_probe(host, port) else "real"] += 1
+        probe = is_probe(host, port)
+        t = by_tag.setdefault(tag or "?", Counter())
+        t["probe" if probe else k] += 1
+        if k != "ok":
+            continue
+        managed = bool(MANAGED.match(email))
+        d = devs.setdefault((ip, email if managed else ""), {"real": 0, "probe": 0, "tags": Counter(), "managed": managed,
+                                                              "who": email})
+        d["probe" if probe else "real"] += 1
         d["tags"][tag or "?"] += 1
-        d["dest"]["%s:%d" % (host, port)] += 1
-        d["users"].add(email)
     f.close()
-    names = {"ok": "IP khach", "cdn": "IP cua CDN Cloudflare/CloudFront", "local": "IP noi bo 127.0.0.1/10.x", "infra": "IP cua mot node Neko"}
-    if not rows:
-        print("Khong co dong log nao trong %d giay." % seconds)
-        print("- Neu ban da bam Real Delay: kiem tra Xray co ghi access log khong (file %s co tang khong)." % LOG)
-        print("- Neu ban chi bam 'Ping' (TCP/ICMP): dung nhu mong doi, Ping khong di vao giao thuc VLESS nen Xray khong ghi gi,")
-        print("  vi vay Ping khong the lam tang so IP.")
+    if not by_tag:
+        print("\nKhông thấy kết nối VLESS nào trong %d giây." % seconds)
+        print("- Kiểm tra điện thoại đang bật VPN với một cấu hình của node %s." % NODE)
+        print("- Nút Ping (TCP/ICMP) không đi qua VLESS nên Xray không ghi gì; hãy mở trang web thật.")
+        print("- Kiểm tra Xray có ghi access log: tail -f %s" % LOG)
         return
-    counted_ips = []
-    print("%-40s %6s %6s %8s  %s" % ("IP", "Tong", "That", "Kiem tra", "Phan loai / cong vao / dich noi bat"))
-    for ip, d in sorted(rows.items(), key=lambda kv: -(kv[1]["real"] + kv[1]["probe"])):
-        n = d["real"] + d["probe"]
-        if d["kind"] == "ok" and d["real"] > 0:
-            verdict = "TINH la thiet bi cua khach"
-            counted_ips.append(ip)
-        elif d["kind"] == "ok":
-            verdict = "KHONG TINH (chi kiem tra mang)"
-        elif d["real"] > 0:
-            verdict = "KHONG TINH IP (%s), nhung ket noi that van kich hoat UUID" % names[d["kind"]]
+    print("\n--- Theo cấu hình ---")
+    bad = []
+    for tag, c in sorted(by_tag.items(), key=lambda kv: -sum(kv[1].values())):
+        nm = names.get(tag, "")
+        lab = "%s (%s)" % (nm, tag) if nm else tag
+        real = c["ok"] + c["cdn"] + c["local"] + c["infra"]
+        if c["ok"]:
+            v = "✔ thấy IP thật của thiết bị"
+        elif c["cdn"]:
+            v = "✗ Xray chỉ thấy IP của CDN (Cloudflare/CloudFront): panel KHÔNG đếm được thiết bị"
+            bad.append(lab)
+        elif c["local"]:
+            v = "✗ Xray chỉ thấy IP nội bộ 127.0.0.1: nginx chưa chuyển IP khách cho Xray"
+            bad.append(lab)
+        elif c["infra"]:
+            v = "! chỉ thấy IP của một node Neko (đang kiểm tra qua tunnel của node khác)"
         else:
-            verdict = "KHONG TINH (%s)" % names[d["kind"]]
-        print("%-40s %6d %6d %8d  %s" % (ip[:40], n, d["real"], d["probe"], verdict))
-        print("    cong vao: %s | dich: %s" % (", ".join(t for t, _ in d["tags"].most_common(3)),
-                                              ", ".join("%s x%d" % x for x in d["dest"].most_common(3))))
-    nets = set()
-    for ip in counted_ips:
-        a = ipaddress.ip_address(ip)
-        nets.add(str(ipaddress.ip_network("%s/24" % ip, strict=False)) if a.version == 4 else str(ipaddress.ip_network("%s/64" % ip, strict=False)))
-    print("\n--- Ket luan ---")
-    print("Tong %d dong log tu %d IP khac nhau." % (total, len(rows)))
-    print("Sau khi loc: %d IP duoc tinh, gop theo mang (IPv4 /24, IPv6 /64) con %d mang." % (len(counted_ips), len(nets)))
-    kinds = Counter(d["kind"] for d in rows.values())
-    if kinds.get("cdn"):
-        print("! Co %d IP cua CDN: Xray dang thay IP cua Cloudflare/CloudFront thay vi IP that cua khach tren cong vao nay." % kinds["cdn"])
-    if kinds.get("infra"):
-        print("! Co %d IP la node Neko: khach dang kiem tra server qua tunnel cua chinh server khac (da duoc loai)." % kinds["infra"])
-    if any(d["kind"] == "ok" and d["real"] == 0 for d in rows.values()):
-        print("! Co IP chi kiem tra mang: day chinh la luot Real Delay/HTTP check, da khong bi tinh nua.")
+            v = "! chỉ có lượt kiểm tra mạng (Real Delay), chưa có kết nối thật"
+        print(" %s" % lab)
+        print("    %d kết nối thật, %d kiểm tra mạng: %s" % (real, c["probe"], v))
+    print("\n--- Thiết bị thấy được (IP đã che bớt 1 phần) ---")
+    if not devs:
+        print(" (không có IP thật nào)")
+    for (ip, _e), d in sorted(devs.items(), key=lambda kv: -(kv[1]["real"] + kv[1]["probe"])):
+        via = ", ".join(names.get(t, t) for t, _ in d["tags"].most_common(2))
+        if not d["managed"]:
+            who = "UUID không do panel tạo%s" % (" (" + d["who"] + ")" if d["who"] else " (UUID quản trị)")
+            v = "panel hiện ở mục 'Thiết bị dùng UUID ngoài panel', không tính vào khách" if d["real"] else "chỉ kiểm tra mạng"
+        else:
+            who = "UUID panel %s" % d["who"].split("@")[0]
+            v = "panel TÍNH là thiết bị của khách" if d["real"] else "chỉ kiểm tra mạng, panel KHÔNG tính"
+        print(" %-22s %s" % (mask_ip(ip), who))
+        print("    %d kết nối thật, %d kiểm tra mạng, qua: %s -> %s" % (d["real"], d["probe"], via or "?", v))
+    print("\n--- Kết luận ---")
+    if bad:
+        print("✗ Cấu hình chưa nhận IP thật: %s" % "; ".join(bad))
+        print("  Sửa: nekomenu > 19 (cho nginx nhận IP thật qua Cloudflare/CloudFront), rồi kiểm tra lại.")
+    else:
+        print("✔ Mọi cấu hình đã dùng trong lúc kiểm tra đều nhận được IP thật của thiết bị.")
+    if any(not d["managed"] and d["real"] for d in devs.values()):
+        print("! Có thiết bị dùng UUID không do panel tạo (thường là link quản trị trong nekomenu > 2).")
+        print("  Panel chỉ đếm thiết bị của UUID tạo trên panel; muốn thử, hãy tạo 1 UUID trên panel rồi dùng link đó.")
 
 
 def main():
@@ -3009,6 +3075,11 @@ do_join() {
   agent_write_env "$panel" "$tok" "$node" "$xb" "$conf" "$api" "${PATCH_ACCESS:-$XLOG_DIR/access.log}"
   tok=""
   j_ok "Đã ghi $AGENT_ENV (quyền 600, chỉ root đọc được)"
+  case $(ngx_realip_state) in
+    old|partial) if ngx_realip_fix quiet && [ "$(ngx_realip_state)" = ok ]; then j_ok "nginx nhận IP thật của thiết bị qua Cloudflare/CloudFront (panel đếm đúng thiết bị)"
+         else j_warn "Chưa sửa được nginx để nhận IP thật qua CDN." "Chạy lại ở nekomenu > 19."; fi ;;
+    ok) j_ok "nginx đã nhận IP thật của thiết bị qua Cloudflare/CloudFront" ;;
+  esac
   local old_pub; old_pub=$(env_get NODE_PUBLIC_IPS)
   if [ -n "$old_pub" ] && [ -n "$pub" ] && [[ ",$old_pub," != *",$pub,"* ]]; then
     sed -i '/^NODE_PUBLIC_IPS=/d' "$AGENT_ENV"; j_ok "Đã xoá NODE_PUBLIC_IPS cũ không khớp IP VPS này"
@@ -3207,6 +3278,7 @@ heal_run() {
   mkdir -p "$AGENT_STATE"
   exec 9>"$AGENT_STATE/heal.lock"
   flock -n 9 || return 0
+  [ "$mode" != auto ] || ngx_realip_refresh 9>&- || true
   conf=$(heal_get XCONF); [ -n "$conf" ] || conf=$(xray_conf_path)
   if [ ! -f "$conf" ]; then heal_log "không thấy cấu hình $conf"; return 0; fi
   parse_patch < <(run_patch inspect "$conf" "$XLOG_DIR" "$(api_port_pick)" 2>&1)
@@ -3279,6 +3351,142 @@ menu_heal() {
     *) ;;
   esac
   return 0
+}
+
+# ------------------------------------------------------------------ IP THẬT CỦA THIẾT BỊ QUA CDN (nginx)
+# Các cấu hình đi qua Cloudflare/CloudFront có nginx đứng trước Xray. nginx chỉ tin dải IP của 2 CDN này, lấy IP khách
+# ở cuối X-Forwarded-For (bỏ qua các IP CDN) rồi chuyển cho Xray. Khách không giả được IP: IP khách tự ghi vào
+# X-Forwarded-For nằm TRƯỚC IP mà CDN thêm vào. Tệp cloudflare.conf (tên cũ của v7.4) được include ở đầu site neko-setup.
+NGX_REALIP=${NEKO_NGX_REALIP:-/etc/nginx/cloudflare.conf}
+NGX_CFRONT=${NEKO_NGX_CFRONT:-/etc/nginx/neko-cloudfront.conf}
+ngx_realip_write() {   # ngx_realip_write <thư mục tạm> : tạo realip.conf + cfront.conf trong thư mục đó, in "CF=.. AWS=.."
+  local d=$1
+  curl -fsS -m 15 https://www.cloudflare.com/ips-v4 > "$d/cf4" 2>/dev/null || true
+  curl -fsS -m 15 https://www.cloudflare.com/ips-v6 > "$d/cf6" 2>/dev/null || true
+  curl -fsS -m 40 https://ip-ranges.amazonaws.com/ip-ranges.json > "$d/aws.json" 2>/dev/null || true
+  printf '%s\n' "$CF_IPS_BUILTIN" > "$d/cfb"
+  cat "$NGX_REALIP" "$NGX_CFRONT" > "$d/old" 2>/dev/null || true
+  python3 -I - "$d" "$STAMP" "$VERSION" <<'PYEOF'
+import ipaddress, json, os, sys
+d, stamp, ver = sys.argv[1:4]
+def rd(n):
+    try:
+        with open(os.path.join(d, n), encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except OSError:
+        return ""
+def nets(text):
+    out = []
+    for w in text.replace(";", " ").split():
+        try:
+            n = ipaddress.ip_network(w.strip(), strict=False)
+        except ValueError:
+            continue
+        if n.prefixlen and n.is_global:
+            out.append(n)
+    return out
+cf, src_cf = nets(rd("cf4") + "\n" + rd("cf6")), "tải mới"
+if len(cf) < 10:
+    cf, src_cf = nets(rd("cfb")), "danh sách có sẵn"
+aws, src_aws = [], "tải mới"
+try:
+    j = json.loads(rd("aws.json"))
+    s = {"CLOUDFRONT", "CLOUDFRONT_ORIGIN_FACING"}
+    aws = [ipaddress.ip_network(p["ip_prefix"]) for p in j.get("prefixes", []) if p.get("service") in s]
+    aws += [ipaddress.ip_network(p["ipv6_prefix"]) for p in j.get("ipv6_prefixes", []) if p.get("service") in s]
+except Exception:
+    aws = []
+if len(aws) < 20:   # không tải được: giữ các dải CloudFront đang có trong cấu hình cũ
+    cfs = set(cf)
+    aws = [n for n in nets(rd("old")) if n not in cfs]
+    src_aws = "giữ danh sách cũ" if aws else "không tải được"
+v4 = list(ipaddress.collapse_addresses([n for n in set(cf) | set(aws) if n.version == 4]))
+v6 = list(ipaddress.collapse_addresses([n for n in set(cf) | set(aws) if n.version == 6]))
+head = ["# neko-realip %d: tạo bởi neko-setup v%s lúc %s" % (2 if aws else 1, ver, stamp),
+        "# nginx chỉ tin %d dải IP Cloudflare (%s) và %d dải IP CloudFront (%s)." % (len(set(cf)), src_cf, len(set(aws)), src_aws),
+        "# IP khách = IP cuối cùng trong X-Forwarded-For sau khi bỏ qua các IP CDN: khách không tự ghi IP giả được."]
+lines = ["set_real_ip_from %s;" % n for n in v4 + v6]
+with open(os.path.join(d, "realip.conf"), "w", encoding="utf-8") as f:
+    f.write("\n".join(head + lines + ["real_ip_header X-Forwarded-For;", "real_ip_recursive on;", ""]))
+with open(os.path.join(d, "cfront.conf"), "w", encoding="utf-8") as f:
+    f.write("\n".join(head + lines + [""]))
+print("CF=%d AWS=%d" % (len(set(cf)), len(set(aws))))
+PYEOF
+}
+ngx_realip_state() {   # ok | partial (thiếu dải CloudFront) | old (chưa sửa) | none (nginx không include tệp này) | nonginx
+  have nginx || { echo nonginx; return 0; }
+  grep -Rqs "include $NGX_REALIP" /etc/nginx/nginx.conf /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null || { echo none; return 0; }
+  if ! grep -qs '^real_ip_header X-Forwarded-For;' "$NGX_REALIP"; then echo old
+  elif grep -qs '^# neko-realip 2' "$NGX_REALIP"; then echo ok
+  elif grep -qs '^# neko-realip 1' "$NGX_REALIP"; then echo partial
+  else echo old; fi
+}
+ngx_realip_fix() {   # ngx_realip_fix [quiet] : ghi lại, kiểm tra nginx -t, nạp lại nginx (không làm rớt kết nối)
+  local q=${1:-} st d out
+  st=$(ngx_realip_state)
+  case $st in
+    nonginx) [ "$q" = quiet ] || echo "  VPS này không dùng nginx (chỉ có cấu hình đi thẳng tới Xray): IP luôn là IP thật"; return 0 ;;
+    none) [ "$q" = quiet ] || echo "  ${C_Y}!${C_0} nginx không do neko-setup tạo (không include $NGX_REALIP): neko-setup không sửa"; return 0 ;;
+  esac
+  d=$(mktemp -d)
+  [ "$q" = quiet ] || echo "  Đang tải danh sách IP của Cloudflare và CloudFront..."
+  out=$(ngx_realip_write "$d" 2>/dev/null || true)
+  if [ ! -s "$d/realip.conf" ]; then rm -rf "$d"; [ "$q" = quiet ] || echo "  ${C_R}✗${C_0} Không tạo được cấu hình"; return 1; fi
+  [ ! -f "$NGX_REALIP" ] || cp -p "$NGX_REALIP" "$d/bak1"
+  [ ! -f "$NGX_CFRONT" ] || cp -p "$NGX_CFRONT" "$d/bak2"
+  cat "$d/realip.conf" > "$NGX_REALIP"
+  cat "$d/cfront.conf" > "$NGX_CFRONT"
+  local terr
+  if terr=$(nginx -t 2>&1); then
+    systemctl reload nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1 || true
+    [ "$q" = quiet ] || echo "  ${C_G}✔${C_0} nginx nhận IP thật của thiết bị qua Cloudflare và CloudFront (${out//AWS=/CloudFront=}, nạp lại nginx, không rớt kết nối)"
+    case $out in *"AWS=0"*) [ "$q" = quiet ] || echo "  ${C_Y}!${C_0} Chưa tải được danh sách IP CloudFront: cấu hình CloudFront chưa nhận IP thật, thử lại sau" ;; esac
+    rm -rf "$d"; return 0
+  fi
+  if [ -f "$d/bak1" ]; then cat "$d/bak1" > "$NGX_REALIP"; else rm -f "$NGX_REALIP"; fi
+  if [ -f "$d/bak2" ]; then cat "$d/bak2" > "$NGX_CFRONT"; else rm -f "$NGX_CFRONT"; fi
+  [ "$q" = quiet ] || { echo "  ${C_R}✗${C_0} nginx không nhận cấu hình mới, đã trả lại như cũ:"; printf '%s\n' "$terr" | grep -v 'syntax is ok' | tail -3 | sed 's/^/      /'; }
+  rm -rf "$d"; return 1
+}
+ngx_realip_refresh() {   # gọi từ tự chữa: làm mới danh sách IP CDN mỗi 14 ngày (thiếu CloudFront: thử lại mỗi giờ)
+  case $(ngx_realip_state) in
+    ok) [ -n "$(find "$NGX_REALIP" -mtime +14 2>/dev/null)" ] || return 0 ;;
+    partial) [ -n "$(find "$NGX_REALIP" -mmin +60 2>/dev/null)" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  touch "$NGX_REALIP"
+  ngx_realip_fix quiet && heal_log "đã làm mới danh sách IP Cloudflare/CloudFront cho nginx" || true
+}
+do_ipcheck() {   # kiểm tra panel có nhận đúng IP thiết bị không
+  local sec=${1:-60} st
+  echo "${C_B}1. nginx nhận IP thật qua Cloudflare/CloudFront${C_0}"
+  st=$(ngx_realip_state)
+  case $st in
+    ok) echo "  ${C_G}✔${C_0} Đã bật ($(sed -n 2p "$NGX_REALIP" | sed 's/^# //'))" ;;
+    old|partial) if [ "$st" = old ]; then echo "  ${C_R}✗${C_0} Chưa bật: các cấu hình qua CloudFront chỉ cho Xray thấy IP của CloudFront (panel không đếm được)."
+         else echo "  ${C_Y}!${C_0} Lần trước chưa tải được danh sách IP CloudFront: cấu hình CloudFront chưa nhận IP thật."; fi
+         if [ "$TTY_OK" = 1 ]; then
+           menu_ask "  ▸ Sửa ngay? (chỉ nạp lại nginx, khách không bị rớt) Gõ y: "
+           case ${MENU_ANS,,} in y|yes) ngx_realip_fix || true ;; esac
+         else ngx_realip_fix || true; fi ;;
+    none) echo "  ${C_Y}!${C_0} nginx không do neko-setup tạo: tự cấu hình real_ip cho Cloudflare/CloudFront" ;;
+    nonginx) echo "  VPS không dùng nginx: các cấu hình đi thẳng tới Xray luôn thấy IP thật" ;;
+  esac
+  echo
+  echo "${C_B}2. Agent${C_0}"
+  if [ ! -f "$AGENT_PY" ]; then echo "  ${C_R}✗${C_0} Chưa cài agent (nekomenu > 11)"; return 1; fi
+  echo "  Agent $(grep -m1 '^VERSION = ' "$AGENT_PY" | cut -d'"' -f2), dịch vụ: $(systemctl is-active neko-agent 2>/dev/null || true)"
+  echo
+  echo "${C_B}3. Theo dõi kết nối ${sec} giây${C_0}"
+  (
+    local k v
+    if [ -f "$AGENT_ENV" ]; then   # tệp kiểu systemd (giá trị có thể có dấu cách): đọc từng dòng, không source
+      while IFS='=' read -r k v; do
+        [[ $k =~ ^[A-Z_][A-Z0-9_]*$ ]] && export "$k=$v"
+      done < "$AGENT_ENV"
+    fi
+    LINKS_TSV=$LINKS_TSV python3 "$AGENT_PY" --diag "$sec"
+  ) || true
 }
 
 # ------------------------------------------------------------------ TỐI ƯU MẠNG THEO VỊ TRÍ + 4 NÚT BẬT/TẮT
@@ -4123,6 +4331,10 @@ do_post_update() {   # chạy bằng bản MỚI ngay sau khi cập nhật
     net_load_toggles
     if net_apply_current >/dev/null 2>&1; then echo "  ${C_G}✔${C_0} Áp dụng lại tối ưu mạng (giữ các mục bạn đã bật/tắt)"; fi
   fi
+  if [ "$(ngx_realip_state)" = old ] || [ "$(ngx_realip_state)" = partial ]; then
+    if ngx_realip_fix quiet && [ "$(ngx_realip_state)" = ok ]; then echo "  ${C_G}✔${C_0} nginx nhận IP thật của thiết bị qua Cloudflare/CloudFront (panel đếm đúng thiết bị)"
+    else echo "  ${C_R}✗${C_0} Chưa sửa xong nginx để nhận IP thật qua CDN (thường do chưa tải được danh sách IP CloudFront): chạy lại nekomenu > 19"; fi
+  fi
   return 0
 }
 # ------------------------------------------------------------------ DỌN DUNG LƯỢNG Ổ ĐĨA
@@ -4157,6 +4369,7 @@ parse_args() {
       --update)    MODE=update ;;
       --post-update) MODE=postupdate ;;
       --clean)     MODE=clean ;;
+      --ip-check)  MODE=ipcheck; if [[ ${2:-} =~ ^[0-9]+$ ]]; then IPCHECK_SEC=$2; shift; fi ;;
       --net-boot)  MODE=netboot ;;
       --net-auto)  MODE=netauto ;;
       --agent-status) MODE=agentstatus ;;
@@ -4222,8 +4435,8 @@ menu_header() {
   15) Gỡ agent khỏi VPS này
   ${C_B}KHÁC${C_0}
   16) Đo ping, giật về Viettel/VNPT/FPT  18) Dọn dung lượng ổ đĩa
-  17) Cập nhật nekomenu từ GitHub        19) Gỡ toàn bộ
-   0) Thoát
+  17) Cập nhật nekomenu từ GitHub        19) Kiểm tra IP thiết bị kết nối
+  20) Gỡ toàn bộ                          0) Thoát
 MENU
   echo "${C_C}=====================================================${C_0}"
   return 0
@@ -4467,11 +4680,12 @@ do_menu() {
             echo; echo "  Mở lại menu bằng bản mới..."; sleep 2; exec bash "$SHARE/neko-setup.sh" --menu
           fi ;;
       18) relaxed do_clean || true ;;
-      19) bash "$ns" --uninstall || true
+      19) relaxed do_ipcheck 60 || true ;;
+      20) bash "$ns" --uninstall || true
           if [ ! -f "$CONF" ] && [ ! -e "$SHARE/neko-setup.sh" ]; then echo "  Đã gỡ xong, thoát menu."; exit 0; fi ;;
       0|q|Q) exit 0 ;;
       "") continue ;;
-      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 19${C_0}"; sleep 1; continue ;;
+      *) echo "  ${C_R}✗ Chỉ nhập số từ 0 đến 20${C_0}"; sleep 1; continue ;;
     esac
     menu_pause
   done
@@ -4496,6 +4710,7 @@ main() {
     update)    if relaxed do_self_update; then exit 0; else exit 1; fi ;;
     postupdate) relaxed do_post_update; exit 0 ;;
     clean)     relaxed do_clean; exit 0 ;;
+    ipcheck)   relaxed do_ipcheck "${IPCHECK_SEC:-60}"; exit 0 ;;
     netauto)   relaxed net_apply_auto; exit 0 ;;
     netboot)   relaxed net_runtime; exit 0 ;;
     agentstatus) relaxed agent_status; exit 0 ;;

@@ -1,4 +1,4 @@
-# neko-setup v8.1
+# neko-setup v8.2
 
 Một file duy nhất để dựng node VLESS (Xray) cho Neko VPN và đưa node lên **Neko Panel**.
 Bản này gộp `neko-setup.sh` (v7.4) và `neko-node-install.sh` (v1.1.0). Repo: https://github.com/KevinSamaVn/nekosetup (repo cũ `neko-node` không còn cần dùng).
@@ -48,8 +48,10 @@ Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị l�
 | Swap | Tạo swap 1–2 GB cho VPS ít RAM, tránh hệ thống tắt Xray khi hết RAM |
 | Đo tuyến về VN | Ping, giật, mất gói tới Viettel, VNPT/Vinaphone, FPT (và một IP bạn nhập) |
 | Cập nhật, dọn ổ đĩa | Cập nhật từ GitHub trong menu; dọn nhật ký hệ thống và gói apt đã tải |
-| IP thật qua CloudFront | nginx lấy IP khách từ `X-Forwarded-For` của CloudFront, nên panel đếm được IP của khách dùng cấu hình CloudFront |
-| Công cụ | `neko-check` (kiểm tra mọi đường, tối ưu mạng, panel) · `neko-diag` · `neko-cert` · `neko-uuid` · `neko-join` · `neko-heal` · `neko-net` · `neko-uninstall` |
+| Thiết bị đang kết nối (như v2board) | Panel → bấm vào VPS: từng UUID có danh sách thiết bị (IP, cấu hình đang dùng, lần cuối). IP của Cloudflare/CloudFront, IP nội bộ và lượt Real Delay không được tính. Thiết bị dùng UUID quản trị (link trong nekomenu) hiện ở mục riêng, không tính vào khách |
+| IP thật qua CDN | nginx chỉ tin dải IP của Cloudflare và CloudFront, lấy IP thiết bị ở cuối `X-Forwarded-For` (khách không tự ghi IP giả được). Tự áp dụng khi cập nhật/đưa VPS lên panel, tự làm mới danh sách IP CDN mỗi 14 ngày |
+| Kiểm tra IP thiết bị | `nekomenu` → 19 (hoặc `neko-ipcheck`): theo dõi 60 giây trong lúc bạn dùng VPN, cho biết từng cấu hình có nhận IP thật không và thiết bị nào được panel tính (IP được che bớt) |
+| Công cụ | `neko-check` (kiểm tra mọi đường, tối ưu mạng, panel) · `neko-diag` · `neko-cert` · `neko-uuid` · `neko-join` · `neko-heal` · `neko-net` · `neko-ipcheck` · `neko-uninstall` |
 
 ## Hồ sơ tối ưu mạng
 
@@ -94,7 +96,8 @@ Dòng lệnh: `neko-net status` · `neko-net all` · `neko-net off-all` · `neko
 16. Đo ping, giật, mất gói về Viettel/VNPT/FPT
 17. Cập nhật nekomenu từ GitHub
 18. Dọn dung lượng ổ đĩa
-19. Gỡ toàn bộ
+19. Kiểm tra IP thiết bị kết nối (sửa nginx nếu cần)
+20. Gỡ toàn bộ
 
 ## Biến môi trường
 
@@ -110,6 +113,8 @@ Dòng lệnh: `neko-net status` · `neko-net all` · `neko-net off-all` · `neko
 - Lấy nhầm UUID của khách (`…@neko`) làm UUID quản trị khi thiếu `/root/neko-secrets.env`.
 - `trustedXForwardedFor` đặt `X-Real-IP` lên đầu (nginx luôn tự ghi header này), để khách không giả IP bằng `CF-Connecting-IP`.
 - v8.1: dòng "Lỗi ở dòng …" hiện ra vô cớ khi cài lại trên VPS đã có agent.
+- v8.2: VPS cài bằng v7.4 chỉ tin IP Cloudflare, nên khách dùng cấu hình CloudFront không hiện thiết bị trên panel.
+- v8.2: kết nối bằng UUID quản trị bị agent bỏ qua hoàn toàn, nên thử VPN bằng link trong nekomenu không thấy gì trên panel.
 
 ## Gỡ
 
