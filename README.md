@@ -1,4 +1,4 @@
-# neko-setup v8.2
+# neko-setup v8.3
 
 Một file duy nhất để dựng node VLESS (Xray) cho Neko VPN và đưa node lên **Neko Panel**.
 Bản này gộp `neko-setup.sh` (v7.4) và `neko-node-install.sh` (v1.1.0). Repo: https://github.com/KevinSamaVn/nekosetup (repo cũ `neko-node` không còn cần dùng).
@@ -19,14 +19,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/n
 
 Lần sau chỉ cần gõ **`nekomenu`**.
 
-**Cập nhật** lên bản mới trên GitHub: `nekomenu` → 17, hoặc chạy lệnh dưới (VPS đang dùng v8.0 phải dùng lệnh này):
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh) --update
-```
-
-Cập nhật giữ nguyên cấu hình Xray, khoá panel và các mục tối ưu đã bật/tắt; agent cũng được nâng cấp nếu có bản mới.
-
 Chạy tự động hoàn toàn (không hỏi gì):
 
 ```bash
@@ -34,6 +26,22 @@ NEKO_NODE=vn3 NEKO_PASSWORD='mật-khẩu' bash <(curl -fsSL .../neko-setup.sh) 
 ```
 
 Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị lưu vào lịch sử lệnh.
+
+## Cập nhật
+
+Cách 1: `nekomenu` → 17.
+
+Cách 2: chạy lệnh dưới (VPS đang dùng v8.0 phải dùng lệnh này):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/KevinSamaVn/nekosetup/main/neko-setup.sh) --update
+```
+
+Cập nhật giữ nguyên cấu hình Xray, khoá panel và các mục tối ưu đã bật/tắt; agent cũng được nâng cấp nếu có bản mới.
+
+**Từ v8.3, bản tải về được kiểm tra SHA256 trước khi dùng.** Script lấy mã đúng từ tệp `neko-setup.sh.sha256` nằm cạnh `neko-setup.sh` trên GitHub. Mã không khớp hoặc không có tệp thì script từ chối cập nhật và giữ bản đang dùng. Khi cập nhật thành công, script in ra SHA256 đã xác minh.
+
+Khi cập nhật lên v8.3, VPS tự đổi routing Xray (xem mục *Bảo mật*). Xray khởi động lại một lần nên khách rớt kết nối vài giây. Nên cập nhật từng VPS một, lúc ít khách.
 
 ## Tính năng
 
@@ -47,11 +55,19 @@ Gõ một dấu cách trước `NEKO_PASSWORD` để mật khẩu không bị l�
 | 4 nút bật/tắt | Giảm ping · Giảm lag · Phản hồi nhanh · Chống ngắt. Có hiệu lực ngay, không khởi động lại Xray |
 | Swap | Tạo swap 1–2 GB cho VPS ít RAM, tránh hệ thống tắt Xray khi hết RAM |
 | Đo tuyến về VN | Ping, giật, mất gói tới Viettel, VNPT/Vinaphone, FPT (và một IP bạn nhập) |
-| Cập nhật, dọn ổ đĩa | Cập nhật từ GitHub trong menu; dọn nhật ký hệ thống và gói apt đã tải |
+| Cập nhật, dọn ổ đĩa | Cập nhật từ GitHub (có kiểm tra SHA256) trong menu; dọn nhật ký hệ thống và gói apt đã tải |
 | Thiết bị đang kết nối (như v2board) | Panel → bấm vào VPS: từng UUID có danh sách thiết bị (IP, cấu hình đang dùng, lần cuối). IP của Cloudflare/CloudFront, IP nội bộ và lượt Real Delay không được tính. Thiết bị dùng UUID quản trị (link trong nekomenu) hiện ở mục riêng, không tính vào khách |
 | IP thật qua CDN | nginx chỉ tin dải IP của Cloudflare và CloudFront, lấy IP thiết bị ở cuối `X-Forwarded-For` (khách không tự ghi IP giả được). Tự áp dụng khi cập nhật/đưa VPS lên panel, tự làm mới danh sách IP CDN mỗi 14 ngày |
 | Kiểm tra IP thiết bị | `nekomenu` → 19 (hoặc `neko-ipcheck`): theo dõi 60 giây trong lúc bạn dùng VPN, cho biết từng cấu hình có nhận IP thật không và thiết bị nào được panel tính (IP được che bớt) |
 | Công cụ | `neko-check` (kiểm tra mọi đường, tối ưu mạng, panel) · `neko-diag` · `neko-cert` · `neko-uuid` · `neko-join` · `neko-heal` · `neko-net` · `neko-ipcheck` · `neko-uninstall` |
+
+## Bảo mật
+
+- **Routing chặn IP nội bộ cả với tên miền (v8.3).** Xray dùng `domainStrategy: IPIfNonMatch`, nên tên miền trỏ về `127.0.0.1` hoặc dải IP nội bộ bị chặn như IP thật. Trước đây `AsIs` chỉ chặn khi khách nhập thẳng IP. VPS đã cài được tự đổi khi chạy `--update` (có sao lưu `config.json.bak-neko-rt-*`, chạy `xray -test` trước, lỗi thì trả lại bản cũ). Lần đầu gặp mỗi tên miền, Xray phải phân giải DNS trước khi chọn đường đi nên có thể chậm hơn một chút.
+- **Cập nhật có kiểm tra SHA256 (v8.3).** Xem mục *Cập nhật*. Script cập nhật chạy bằng root, nên bản tải về không khớp mã thì không được dùng.
+- **Tệp tạm an toàn (v8.3).** Trình cài/gỡ Xray tải về tệp tạm tạo bằng `mktemp`, không dùng tên cố định trong `/tmp`.
+- **ufw (v8.3).** Script chỉ xoá quy tắc ufw do chính nó đã mở, không đụng quy tắc bạn tự thêm.
+- Script không chứa token hay mật khẩu nào. Khoá của VPS lưu ở `/etc/neko-agent.env` (quyền 600).
 
 ## Hồ sơ tối ưu mạng
 
@@ -94,14 +110,39 @@ Dòng lệnh: `neko-net status` · `neko-net all` · `neko-net off-all` · `neko
 14. Tình trạng agent
 15. Gỡ agent
 16. Đo ping, giật, mất gói về Viettel/VNPT/FPT
-17. Cập nhật nekomenu từ GitHub
+17. Cập nhật nekomenu từ GitHub (có kiểm tra SHA256)
 18. Dọn dung lượng ổ đĩa
 19. Kiểm tra IP thiết bị kết nối (sửa nginx nếu cần)
 20. Gỡ toàn bộ
 
 ## Biến môi trường
 
-`PANEL_URL` (mặc định `https://panel.nekovpn.org`) · `NEKO_NODE` (tên VPS, hoặc `auto` = lấy IP) · `NEKO_PASSWORD` · `NEKO_TOKEN` (cách cũ, dùng AGENT_TOKEN chung) · `XRAY_SERVICE` · `NEKO_SELF_URL` (link raw của chính file này).
+| Biến | Tác dụng |
+|---|---|
+| `PANEL_URL` | Địa chỉ panel (mặc định `https://panel.nekovpn.org`) |
+| `NEKO_NODE` | Tên VPS, hoặc `auto` = lấy IP |
+| `NEKO_PASSWORD` | Mật khẩu thêm VPS tạo trên panel |
+| `NEKO_TOKEN` | Cách cũ, dùng `AGENT_TOKEN` chung |
+| `XRAY_SERVICE` | Tên dịch vụ systemd của Xray nếu không phải `xray` |
+| `NEKO_SELF_URL` | Link raw của chính file này (tệp `.sha256` phải nằm ngay cạnh, cùng tên + `.sha256`) |
+| `NEKO_SELF_SHA256` | Ghim mã SHA256 mong đợi của bản cập nhật, ưu tiên hơn tệp `.sha256` trên GitHub |
+| `NEKO_SKIP_SHA` | `1` = bỏ qua kiểm tra SHA256 khi cập nhật (không khuyên dùng) |
+| `NEKO_VLESS_ENC` | `0` = tắt VLESS Encryption (mặc định `1`, cần Xray từ 25.9.5) |
+| `NEKO_WS_ED` | Early data của WebSocket trong link (mặc định `2048`, `0` = tắt) |
+| `NEKO_CONN_IDLE` | Số giây Xray giữ kết nối rảnh (mặc định `1800`) |
+| `NEKO_BLOCK_QUIC` | `0` = không chặn UDP 443 ở Xray (mặc định `1`) |
+
+## Cho người quản lý repo: đăng bản mới
+
+Mỗi lần sửa `neko-setup.sh`, tạo lại tệp mã rồi đăng **cả hai** lên GitHub cùng lúc:
+
+```bash
+sha256sum neko-setup.sh > neko-setup.sh.sha256
+```
+
+- Chỉ đăng script mà không đăng tệp `.sha256` thì mọi VPS sẽ từ chối cập nhật.
+- GitHub có thể giữ bản cũ vài phút. Nếu báo mã không khớp ngay sau khi đăng, chờ vài phút rồi chạy lại.
+- Tệp `.sha256` nằm cùng repo nên chống được tải hỏng hoặc đăng thiếu đồng bộ, nhưng không chống được người chiếm tài khoản GitHub. Muốn chắc hơn, ghim mã bằng `NEKO_SELF_SHA256`.
 
 ## Đã sửa so với v7.4
 
@@ -115,11 +156,14 @@ Dòng lệnh: `neko-net status` · `neko-net all` · `neko-net off-all` · `neko
 - v8.1: dòng "Lỗi ở dòng …" hiện ra vô cớ khi cài lại trên VPS đã có agent.
 - v8.2: VPS cài bằng v7.4 chỉ tin IP Cloudflare, nên khách dùng cấu hình CloudFront không hiện thiết bị trên panel.
 - v8.2: kết nối bằng UUID quản trị bị agent bỏ qua hoàn toàn, nên thử VPN bằng link trong nekomenu không thấy gì trên panel.
+- v8.3: routing Xray đổi từ `AsIs` sang `IPIfNonMatch`, chặn tên miền trỏ về IP nội bộ. VPS đã cài tự được sửa khi `--update`.
+- v8.3: cập nhật neko-setup kiểm tra SHA256 (tệp `neko-setup.sh.sha256`) trước khi dùng.
+- v8.3: trình cài/gỡ Xray dùng tệp tạm `mktemp`.
+- v8.3: không còn xoá quy tắc ufw `443/udp`, `8388/udp` và các quy tắc không do script mở.
+- v8.3: địa chỉ mặc định của cấu hình 3, 4, 5 đổi thành `vnpt.nekovpn.top`.
 
 ## Gỡ
 
 - `neko-uninstall`: gỡ toàn bộ, gồm cả agent, tự chữa, tối ưu mạng và swap do neko tạo.
 - `nekomenu` → 15: chỉ gỡ agent.
 - Xoá VPS khỏi panel: Panel → **Xoá VPS cũ**.
-
-Script không chứa token hay mật khẩu nào. Khoá của VPS lưu ở `/etc/neko-agent.env` (quyền 600).
