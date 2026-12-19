@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 trap 'echo "Lỗi ở dòng $LINENO (lệnh: $BASH_COMMAND)" >&2' ERR
 
-VERSION="8.2"
+VERSION="8.3"
 
 XDIR=${NEKO_XDIR:-/usr/local/etc/xray}
 CONF=$XDIR/config.json
@@ -333,7 +333,7 @@ collect_cf443() {
 }
 collect_ws() {
   cfg_header 3 "$(cfg_name ws)"
-  field WS_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
+  field WS_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekovpn.top"
   field WS_PORT wsport "Port" "Cổng nginx lắng nghe và cũng là cổng trong link" "443"
   field WS_HOST host "WebSocket Host" "Tên miền đã bật Cloudflare Proxy (mây CAM) và trỏ về IP VPS"
   field WS_PATH path "WebSocket Path" "Đường dẫn WebSocket" "/nekopat"
@@ -342,7 +342,7 @@ collect_ws() {
 }
 collect_xq() {
   cfg_header 4 "$(cfg_name xq)"
-  field XQ_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
+  field XQ_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekovpn.top"
   field XQ_PORT wsport "Port" "Cổng trong link. Cloudflare chỉ nhận HTTP/3 (QUIC) ở cổng 443, nên phải là 443" "443"
   field XQ_HOST host "XHTTP Host" "Tên miền đã bật Cloudflare Proxy (mây CAM). Có thể trùng host WS, nginx tách theo path"
   field XQ_PATH path "XHTTP Path" "Đường dẫn XHTTP" "/nekopat"
@@ -352,7 +352,7 @@ collect_xq() {
 }
 collect_xa() {
   cfg_header 5 "$(cfg_name xa)"
-  field XA_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekotunnel.shop"
+  field XA_ADDR addr "Address" "Tên miền/IP app kết nối tới" "vnpt.nekovpn.top"
   field XA_PORT lport "Port" "Cổng nginx lắng nghe và cũng là cổng trong link" "8443"
   field XA_HOST host "XHTTP Host" "Tên miền đã bật Cloudflare Proxy (mây CAM) và trỏ về IP VPS"
   field XA_PATH path "XHTTP Path" "Đường dẫn XHTTP" "/nekopat"
@@ -764,9 +764,10 @@ stage_install_xray() {
   if ! command -v xray >/dev/null; then
     state_once XRAY_BY_NEKO 1
     echo "Chưa có Xray, đang cài bằng script chính thức của XTLS"
-    curl -fsSL -o /tmp/xray-install.sh https://github.com/XTLS/Xray-install/raw/main/install-release.sh
-    bash /tmp/xray-install.sh install
-    rm -f /tmp/xray-install.sh
+    local xi; xi=$(mktemp)
+    curl -fsSL -o "$xi" https://github.com/XTLS/Xray-install/raw/main/install-release.sh || { rm -f "$xi"; die "Không tải được trình cài Xray"; }
+    bash "$xi" install || { rm -f "$xi"; die "Trình cài Xray báo lỗi"; }
+    rm -f "$xi"
     command -v xray >/dev/null || die "Cài Xray thất bại"
   fi
   xray version | sed -n 1p
@@ -1152,7 +1153,7 @@ $joined,
     { "tag": "block", "protocol": "blackhole" }
   ],
   "routing": {
-    "domainStrategy": "AsIs",
+    "domainStrategy": "IPIfNonMatch",
     "rules": [
       { "type": "field", "inboundTag": ["api"], "outboundTag": "api" },
       { "type": "field", "ip": ["geoip:private"], "outboundTag": "block" },
@@ -1191,7 +1192,8 @@ stage_network_firewall() {
       grep -qE "^$p/tcp[[:space:]]" <<< "$before" || state_add_port "$p"
       ufw allow "$p/tcp" >/dev/null
     done
-    for p in 8388/tcp 8388/udp 443/udp; do ufw delete allow "$p" >/dev/null 2>&1 || true; done
+    # quy tắc 8388 của bản cũ: chỉ xoá nếu chính script đã mở (có trong state), không đụng quy tắc bạn tự thêm
+    [[ " $(state_get UFW_PORTS) " != *" 8388 "* ]] || ufw delete allow 8388/tcp >/dev/null 2>&1 || true
     echo "Đã mở cổng trên ufw: $(listen_ports)"
   else
     echo "ufw không bật, bỏ qua (nhớ mở cổng ở firewall của nhà cung cấp VPS)"
@@ -1381,6 +1383,26 @@ self_path() {
   elif [ -f "$SHARE/neko-setup.sh" ]; then printf '%s' "$SHARE/neko-setup.sh"; fi
   return 0
 }
+# tải neko-setup từ GitHub và kiểm tra SHA256 trước khi dùng (root sẽ chạy tệp này).
+# SHA256 đúng lấy từ: NEKO_SELF_SHA256 (ghim tay) > tệp "$SELF_URL.sha256" đặt cạnh script. NEKO_SKIP_SHA=1 bỏ qua (không khuyên dùng).
+self_fetch() {   # self_fetch <tệp đích> <giây chờ> : 0 nếu tải được và SHA256 khớp
+  local dest=$1 to=${2:-60} want="" got hf
+  curl -fsSL -m "$to" -o "$dest" "$SELF_URL" || { echo "  Không tải được $SELF_URL" >&2; return 1; }
+  if ! bash -n "$dest" 2>/dev/null || ! grep -q '^VERSION="' "$dest"; then echo "  Tệp tải về bị lỗi (không phải neko-setup)" >&2; return 1; fi
+  if [ "${NEKO_SKIP_SHA:-0}" = 1 ]; then echo "  CẢNH BÁO: bỏ qua kiểm tra SHA256 (NEKO_SKIP_SHA=1)" >&2; return 0; fi
+  got=$(sha256sum "$dest" | cut -d' ' -f1)
+  if [ -n "${NEKO_SELF_SHA256:-}" ]; then want=${NEKO_SELF_SHA256,,}
+  else
+    hf=$(mktemp)
+    if curl -fsSL -m 20 -o "$hf" "$SELF_URL.sha256" 2>/dev/null; then want=$(awk 'NR==1{print tolower($1)}' "$hf"); fi
+    rm -f "$hf"
+  fi
+  if ! [[ $want =~ ^[0-9a-f]{64}$ ]]; then
+    echo "  Không lấy được SHA256 để đối chiếu ($SELF_URL.sha256), từ chối dùng bản tải về" >&2; return 1
+  fi
+  if [ "$got" != "$want" ]; then echo "  SHA256 KHÔNG KHỚP (tải về $got, mong đợi $want), từ chối dùng bản tải về" >&2; return 1; fi
+  return 0
+}
 # chép script vào $SHARE; chạy bằng "bash <(curl ...)" thì tải bản đầy đủ từ GitHub (trước đây bỏ qua nên nekomenu báo thiếu tệp)
 install_self() {
   local s t; mkdir -p "$SHARE"
@@ -1390,10 +1412,10 @@ install_self() {
     return 0
   fi
   t=$(mktemp)
-  if curl -fsSL -m 60 -o "$t" "$SELF_URL" && bash -n "$t" && grep -q '^VERSION=' "$t"; then
+  if self_fetch "$t" 60; then
     install -m 755 "$t" "$SHARE/neko-setup.sh"; rm -f "$t"; return 0
   fi
-  rm -f "$t"; echo "Không tải được $SELF_URL để cài lệnh nekomenu" >&2; return 1
+  rm -f "$t"; echo "Không tải/kiểm tra được $SELF_URL để cài lệnh nekomenu" >&2; return 1
 }
 install_commands() {
   install_self || true
@@ -1676,9 +1698,10 @@ LIST
   fi
   systemctl stop xray 2>/dev/null
   if [ "$xray_rm" = 1 ]; then
-    if curl -fsSL -o /tmp/xray-install.sh https://github.com/XTLS/Xray-install/raw/main/install-release.sh; then
-      bash /tmp/xray-install.sh remove --purge >/dev/null 2>&1; rm -f /tmp/xray-install.sh
-    else warn "Không tải được trình gỡ Xray chính thức, Xray vẫn còn trên máy"; fi
+    local xi; xi=$(mktemp)
+    if curl -fsSL -o "$xi" https://github.com/XTLS/Xray-install/raw/main/install-release.sh; then
+      bash "$xi" remove --purge >/dev/null 2>&1; rm -f "$xi"
+    else rm -f "$xi"; warn "Không tải được trình gỡ Xray chính thức, Xray vẫn còn trên máy"; fi
   else
     systemctl disable xray 2>/dev/null
   fi
@@ -3897,6 +3920,50 @@ net_ka_fix() {   # thêm connIdle 1800 + nhịp WS 30 giây vào cấu hình Xra
     echo "  ${C_R}✗${C_0} Xray không chạy với cấu hình mới: đã trả lại cấu hình cũ"; return 1
   fi
 }
+# ---- v8.3: routing "AsIs" không chặn được tên miền trỏ về IP nội bộ (127.0.0.1, 10.x...): đổi sang IPIfNonMatch
+net_route_py() {   # in OK | CHANGED | ERR ; CHANGED thì ghi cấu hình mới vào <cấu hình>.neko-rt.json
+  python3 -I - "$1" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception:
+    print("ERR"); sys.exit(0)
+rt = cfg.get("routing")
+if not isinstance(rt, dict) or rt.get("domainStrategy", "AsIs") != "AsIs":
+    print("OK"); sys.exit(0)
+rules = rt.get("rules") if isinstance(rt.get("rules"), list) else []
+blk = any(isinstance(r, dict) and r.get("outboundTag") == "block" and "geoip:private" in (r.get("ip") or []) for r in rules)
+if not blk:
+    print("OK"); sys.exit(0)
+rt["domainStrategy"] = "IPIfNonMatch"
+with open(path + ".neko-rt.json", "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+print("CHANGED")
+PYEOF
+}
+net_route_fix() {   # sửa cấu hình Xray đã cài: kiểm tra, sao lưu, khởi động lại, lỗi thì trả lại bản cũ
+  local conf out
+  conf=$(xray_conf_path); [ -f "$conf" ] || return 0
+  xray_conf_is_dir && return 0
+  out=$(net_route_py "$conf")
+  [ "$out" = CHANGED ] || { rm -f "$conf.neko-rt.json"; return 0; }
+  if ! xray_test_file "$conf.neko-rt.json"; then
+    rm -f "$conf.neko-rt.json"; echo "  ${C_Y}⚠${C_0} Xray không nhận cấu hình routing mới, giữ nguyên cấu hình cũ"; return 1
+  fi
+  cp -p "$conf" "$conf.bak-neko-rt-$STAMP"
+  cat "$conf.neko-rt.json" > "$conf"; rm -f "$conf.neko-rt.json"
+  systemctl restart "$XRAY_SERVICE" 9>&- || true
+  sleep 1
+  if [ "$(systemctl is-active "$XRAY_SERVICE" 2>/dev/null || true)" = active ]; then
+    echo "  ${C_G}✔${C_0} Đã chặn tên miền trỏ về IP nội bộ (routing IPIfNonMatch, sao lưu: $conf.bak-neko-rt-$STAMP)"
+  else
+    cp -p "$conf.bak-neko-rt-$STAMP" "$conf"; systemctl restart "$XRAY_SERVICE" 9>&- || true
+    echo "  ${C_R}✗${C_0} Xray không chạy với routing mới: đã trả lại cấu hình cũ"; return 1
+  fi
+}
 # ---- swap: VPS ít RAM hết bộ nhớ thì hệ thống tắt Xray (khách rớt hết). Swap làm chỗ dự phòng.
 net_swap_state() {   # "neko <MB>" | "other <MB>" | "none"
   local t
@@ -4299,11 +4366,8 @@ do_self_update() {
   mkdir -p "$SHARE"; cur=$SHARE/neko-setup.sh
   t=$(mktemp "$SHARE/.neko-setup.XXXXXX")
   echo "  Đang tải bản mới: $SELF_URL"
-  if ! curl -fsSL -m 90 -o "$t" "$SELF_URL"; then
-    rm -f "$t"; echo "  ${C_R}✗${C_0} Không tải được (VPS có vào được GitHub không?)"; return 1
-  fi
-  if ! bash -n "$t" 2>/dev/null || ! grep -q '^VERSION="' "$t"; then
-    rm -f "$t"; echo "  ${C_R}✗${C_0} Tệp tải về bị lỗi, giữ bản đang dùng"; return 1
+  if ! self_fetch "$t" 90; then
+    rm -f "$t"; echo "  ${C_R}✗${C_0} Không tải hoặc không xác minh được bản mới, giữ bản đang dùng"; return 1
   fi
   nv=$(grep -m1 '^VERSION="' "$t" | cut -d'"' -f2)
   if [ -f "$cur" ] && [ "$(sha_of "$t")" = "$(sha_of "$cur")" ]; then
@@ -4314,6 +4378,7 @@ do_self_update() {
   local had=0
   if [ -f "$cur" ]; then cp -p "$cur" "$cur.bak"; had=1; fi
   chmod 755 "$t"; mv -f "$t" "$cur"
+  echo "  SHA256 đã xác minh: $(sha_of "$cur")"
   if [ "$had" = 1 ]; then echo "  ${C_G}✔${C_0} Đã cập nhật neko-setup lên v$nv (bản cũ lưu ở $cur.bak)"
   else echo "  ${C_G}✔${C_0} Đã cài neko-setup v$nv"; fi
   bash "$cur" --post-update
@@ -4327,6 +4392,7 @@ do_post_update() {   # chạy bằng bản MỚI ngay sau khi cập nhật
       echo "  ${C_G}✔${C_0} Agent đã lên v$AGENT_VERSION"
     else echo "  ${C_R}✗${C_0} Chưa cập nhật được agent"; fi
   fi
+  if [ -f "$ENVF" ]; then ( set +eE +o pipefail; trap - ERR; net_route_fix ) || true; fi
   if [ -f "$NET_CONF" ]; then
     net_load_toggles
     if net_apply_current >/dev/null 2>&1; then echo "  ${C_G}✔${C_0} Áp dụng lại tối ưu mạng (giữ các mục bạn đã bật/tắt)"; fi
