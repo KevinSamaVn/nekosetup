@@ -1,4 +1,4 @@
-# neko-setup v8.3
+# neko-setup v8.5
 
 Một file duy nhất để dựng node VLESS (Xray) cho Neko VPN và đưa node lên **Neko Panel**.
 Bản này gộp `neko-setup.sh` (v7.4) và `neko-node-install.sh` (v1.1.0). Repo: https://github.com/KevinSamaVn/nekosetup (repo cũ `neko-node` không còn cần dùng).
@@ -42,6 +42,10 @@ Cập nhật giữ nguyên cấu hình Xray, khoá panel và các mục tối ư
 **Từ v8.3, bản tải về được kiểm tra SHA256 trước khi dùng.** Script lấy mã đúng từ tệp `neko-setup.sh.sha256` nằm cạnh `neko-setup.sh` trên GitHub. Mã không khớp hoặc không có tệp thì script từ chối cập nhật và giữ bản đang dùng. Khi cập nhật thành công, script in ra SHA256 đã xác minh.
 
 Khi cập nhật lên v8.3, VPS tự đổi routing Xray (xem mục *Bảo mật*). Xray khởi động lại một lần nên khách rớt kết nối vài giây. Nên cập nhật từng VPS một, lúc ít khách.
+
+Cập nhật lên v8.5: agent lên v2.7 và cấu hình Xray được thêm `RoutingService` cùng outbound `neko-limit` (có sao lưu `config.json.bak-neko-heal-*`, chạy `xray -test` trước, lỗi thì trả lại bản cũ). Xray khởi động lại một lần nên khách rớt kết nối vài giây; cập nhật từng VPS một, lúc ít khách.
+
+Cập nhật từ v8.3 lên v8.4 chỉ thêm mục menu 21 và 22, không đụng tới cấu hình Xray và không khởi động lại Xray.
 
 ## Tính năng
 
@@ -114,6 +118,10 @@ Dòng lệnh: `neko-net status` · `neko-net all` · `neko-net off-all` · `neko
 18. Dọn dung lượng ổ đĩa
 19. Kiểm tra IP thiết bị kết nối (sửa nginx nếu cần)
 20. Gỡ toàn bộ
+21. Xem cấu hình Xray: tệp đang dùng, kết quả `xray -test`, bảng tóm tắt các inbound (tag, cổng, transport, path, host, số client). Xem toàn bộ nội dung thì mặc định ẩn UUID (giữ 8 ký tự đầu), `privateKey`, `password` và `decryption`; muốn hiện đầy đủ phải gõ `y` xác nhận. Cấu hình WebSocket còn để `host` trong `headers` (kiểu cũ, Xray báo deprecated) sẽ có cảnh báo ngay trong bảng.
+22. Sửa cấu hình Xray (an toàn): mở nano (hoặc `$EDITOR`, vim, vi) trên **bản nháp**, chạy `xray -test` trước khi áp dụng, hiện thay đổi (đã ẩn khoá) và chỉ áp dụng khi bạn gõ `y`. Bản cũ được sao lưu thành `config.json.bak-neko-edit-<ngày-giờ>` (giữ 10 bản mới nhất). Nếu Xray không chạy sau khi khởi động lại thì tự trả về bản cũ. Có thêm mục khôi phục từ các bản `.bak-neko-*`. Chưa hỗ trợ Xray dùng nhiều tệp (`-confdir`).
+
+Lưu ý khi sửa tay: Xray khởi động lại nên khách rớt vài giây, user do panel tạo được agent nạp lại sau khoảng 1 phút; đổi cổng hoặc path của inbound thì nginx phải khớp; chạy lại mục 9 sẽ tạo lại cấu hình từ thông tin đã lưu và ghi đè phần sửa tay. Đừng xoá inbound `api` hoặc inbound VLESS đang gắn với panel.
 
 ## Biến môi trường
 
@@ -161,6 +169,8 @@ sha256sum neko-setup.sh > neko-setup.sh.sha256
 - v8.3: trình cài/gỡ Xray dùng tệp tạm `mktemp`.
 - v8.3: không còn xoá quy tắc ufw `443/udp`, `8388/udp` và các quy tắc không do script mở.
 - v8.3: địa chỉ mặc định của cấu hình 3, 4, 5 đổi thành `vnpt.nekovpn.top`.
+- v8.5: giới hạn số thiết bị (IP) của từng UUID giống v2board. Panel (bản v11 trở lên) giữ chỗ cho IP vào trước; agent thêm luật vào Xray đang chạy để từ chối IP dư, không gỡ UUID, không khởi động lại Xray. Mất liên lạc với panel quá 3 phút thì tự bỏ chặn.
+- v8.4: thêm `nekomenu` → 21 (xem cấu hình Xray, ẩn khoá) và 22 (sửa cấu hình Xray có kiểm tra, sao lưu, tự khôi phục).
 
 ## Gỡ
 
